@@ -961,6 +961,12 @@ Widget _moreMenu(BuildContext context, {required bool busy}) {
         Navigator.of(context)
             .push(MaterialPageRoute(builder: (_) => const ReconcilePage()));
       } else if (v == 'machinesMgr') {
+        if (homeBusyG || machBusyG || chainRunning) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('استنى لحد ما الفحص يخلص أو وقّفه الأول.')),
+          );
+          return;
+        }
         Navigator.of(
           context,
         ).push(MaterialPageRoute(builder: (_) => const MachinesManagerPage()));
@@ -1367,9 +1373,12 @@ class AppSettings extends ChangeNotifier with WidgetsBindingObserver {
 
 final AppSettings appSettings = AppSettings();
 
-// لون هوية التطبيق (A2R): أزرق ملكي. بيتضاف في آخر القايمة علشان اللي اختار لون قبل كده يفضل لونه.
+// لون هوية التطبيق (A2R): أزرق ملكي.
 const Color kBrandSeed = Color(0xFF2B59C3);
-const int kDefaultSeed = 6; // مكان kBrandSeed في kSeeds
+// A2R POS Public: لونها الافتراضي ذهبي (زي أيقونتها) علشان تبان مختلفة عن POS2 الأزرق وهما جنب بعض.
+// اللي اختار لون بإيده قبل كده بيفضل لونه.
+const Color kPublicSeed = Color(0xFFB8860B);
+const int kDefaultSeed = 7; // مكان kPublicSeed في kSeeds
 const List<Color> kSeeds = [
   Colors.teal,
   Colors.blue,
@@ -1378,6 +1387,7 @@ const List<Color> kSeeds = [
   Colors.orange,
   Colors.purple,
   kBrandSeed,
+  kPublicSeed,
 ];
 const List<String> kSeedNamesAr = [
   'تيل',
@@ -1387,6 +1397,7 @@ const List<String> kSeedNamesAr = [
   'برتقالي',
   'بنفسجي',
   'A2R (الهوية)',
+  'ذهبي (Public)',
 ];
 const List<String> kSeedNamesEn = [
   'Teal',
@@ -1396,6 +1407,7 @@ const List<String> kSeedNamesEn = [
   'Orange',
   'Purple',
   'A2R (brand)',
+  'Gold (Public)',
 ];
 
 // ───────── حالة مشتركة بين التابين ─────────
@@ -3643,6 +3655,19 @@ String _nearKnown(String tid, List<String> texts) {
   return '';
 }
 
+// رقم بيفرق في رقم واحد عن ماكينة متسجلة ومش عارفين وحدته من الإيصال: مش بنسجّله، وبننبّه للمراجعة
+void _nearHeldWarn(String tid) {
+  for (final k in terminals.keys) {
+    if (_digitDiff(k, tid) <= 1) {
+      final t = terminals[k]!;
+      final msg =
+          '⚠️ رقم الماكينة على الإيصال $tid قريب من $k (${t.unitName} - ماكينة ${t.orderNum}) — راجع الماكينة، ولو هي ماكينة جديدة فعلاً ضيفها من إدارة الماكينات';
+      if (!registryWarnings.contains(msg)) registryWarnings.add(msg);
+      return;
+    }
+  }
+}
+
 // تعلّم "حذر" من إيصالات الدفع: ماكينة جديدة بس لو رقمها اتقرا مرتين على الأقل، ووحدتها معروفة أصلاً،
 // ومش غلطة رقم واحد من ماكينة معروفة. غير كده بنسيبها من غير ما نخترع ماكينة.
 String? _discoverTerminalStrict(List<String> texts) {
@@ -3657,7 +3682,10 @@ String? _discoverTerminalStrict(List<String> texts) {
   final tid = best.key;
   if (terminals.containsKey(tid)) return tid;
   final nk = _nearKnown(tid, texts);
-  if (nk == '?') return null;
+  if (nk == '?') {
+    _nearHeldWarn(tid);
+    return null;
+  }
   if (nk.isNotEmpty) return nk;
   if (best.value < 2) return null;
   final mid = extractMerchantId(texts);
@@ -3706,7 +3734,10 @@ String? discoverTerminal(List<String> texts, {bool strict = false}) {
   final tid = ranked.first.key;
   if (terminals.containsKey(tid)) return tid;
   final nk = _nearKnown(tid, texts);
-  if (nk == '?') return null;
+  if (nk == '?') {
+    _nearHeldWarn(tid);
+    return null;
+  }
   if (nk.isNotEmpty) return nk;
   final name = extractUnitName(texts);
   final mid = extractMerchantId(texts);
@@ -21555,355 +21586,551 @@ class MachinesManagerPage extends StatefulWidget {
   State<MachinesManagerPage> createState() => _MachinesManagerPageState();
 }
 
-class _MachinesManagerPageState extends State<MachinesManagerPage> {
-  bool get _locked => homeBusyG || machBusyG || chainRunning;
-
-  void _snack(String t) {
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: w.Text(t)));
+// خانة Merchant ID: بتكتب فيها عادي، وكمان لما تدوس عليها بتظهر قايمة بكل الـ Merchant IDs المسجلة (مع اسم الوحدة)
+Widget _merchantField(TextEditingController c, String label) {
+  final opts = <String, String>{};
+  for (final r in registry) {
+    if (r.merchant.isNotEmpty) opts.putIfAbsent(r.merchant, () => r.unit);
   }
+  return Autocomplete<String>(
+    initialValue: TextEditingValue(text: c.text),
+    optionsBuilder: (v) {
+      final q = v.text.replaceAll(RegExp(r'\D'), '');
+      return opts.keys.where((k) => q.isEmpty || k.contains(q));
+    },
+    onSelected: (o) => c.text = o,
+    fieldViewBuilder: (ctx, tc, fn, onSubmit) => TextField(
+      controller: tc,
+      focusNode: fn,
+      keyboardType: TextInputType.number,
+      onChanged: (v) => c.text = v,
+      decoration: InputDecoration(
+        labelText: label,
+        suffixIcon: opts.isEmpty ? null : const Icon(Icons.arrow_drop_down),
+      ),
+    ),
+    optionsViewBuilder: (ctx, onSelected, options) => Align(
+      alignment: Alignment.topLeft,
+      child: Material(
+        elevation: 4,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxHeight: 220, maxWidth: 300),
+          child: ListView(
+            padding: EdgeInsets.zero,
+            shrinkWrap: true,
+            children: [
+              for (final o in options)
+                ListTile(
+                  dense: true,
+                  title: w.Text(o, textDirection: TextDirection.ltr),
+                  subtitle: w.Text(opts[o] ?? ''),
+                  onTap: () => onSelected(o),
+                ),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
+}
 
+class _MachinesManagerPageState extends State<MachinesManagerPage> {
   void _commit() {
     rebuildFromRegistry();
     saveRegistry();
     if (mounted) setState(() {});
   }
 
-  bool _guard() {
-    if (!_locked) return true;
-    _snack('استنى لحد ما الفحص يخلص أو وقّفه الأول.');
-    return false;
-  }
+  void _snack(String m) => ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: w.Text(m)));
 
-  // تعديل أو إضافة سطر (index = null = سطر جديد في الآخر)
-  Future<void> _edit(int? index) async {
-    if (!_guard()) return;
-    final cur = index == null ? MachineRow() : registry[index];
-    final tidCtl = TextEditingController(text: cur.tid);
-    final unitCtl = TextEditingController(text: cur.unit);
-    final merCtl = TextEditingController(text: cur.merchant);
-    var spare = cur.spare;
-    var active = cur.status != 'off';
-    final units = <String, String>{}; // Merchant ID -> اسم الوحدة (للاختيار السريع)
-    for (final r in registry) {
-      if (r.merchant.isNotEmpty) units.putIfAbsent(r.merchant, () => r.unit);
-    }
+  bool _tidTaken(String tid, MachineRow except) => registry.any((x) => !identical(x, except) && x.tid == tid);
+
+  // ───── تعديل سطر ─────
+  Future<void> _edit(int i) async {
+    final m = registry[i];
+    final tid = TextEditingController(text: m.tid);
+    final name = TextEditingController(text: m.unit);
+    final mer = TextEditingController(text: m.merchant);
+    var off = m.status == 'off';
     final ok = await showDialog<bool>(
       context: context,
-      builder: (c) => StatefulBuilder(
-        builder: (c, setS) => AlertDialog(
-          title: w.Text(
-            index == null ? 'إضافة ماكينة' : 'ماكينة ${index + 1}',
-          ),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setS) => AlertDialog(
+          title: w.Text('ماكينة ${i + 1}'),
           content: SingleChildScrollView(
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
                 TextField(
-                  controller: tidCtl,
-                  autofocus: index == null,
+                  controller: tid,
                   keyboardType: TextInputType.number,
-                  maxLength: 8,
-                  decoration: const InputDecoration(
-                    labelText: 'رقم الترمنل TID (فاضي = مكان محجوز)',
-                    isDense: true,
-                  ),
-                ),
-                TextField(
-                  controller: unitCtl,
-                  decoration: const InputDecoration(
-                    labelText: 'اسم الوحدة',
-                    isDense: true,
-                  ),
+                  decoration: InputDecoration(labelText: tr('Terminal ID (فاضي = مكان محجوز)')),
                 ),
                 const SizedBox(height: 8),
                 TextField(
-                  controller: merCtl,
-                  keyboardType: TextInputType.number,
-                  decoration: const InputDecoration(
-                    labelText: 'Merchant ID (نفس الكود = نفس الوحدة)',
-                    isDense: true,
-                  ),
+                  controller: name,
+                  textDirection: TextDirection.rtl,
+                  decoration: InputDecoration(labelText: tr('اسم الوحدة')),
                 ),
-                if (units.isNotEmpty)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 6),
-                    child: Wrap(
-                      spacing: 6,
-                      runSpacing: 4,
-                      children: [
-                        for (final e in units.entries)
-                          ActionChip(
-                            visualDensity: VisualDensity.compact,
-                            label: w.Text(
-                              e.value.isEmpty ? e.key : e.value,
-                              style: const TextStyle(fontSize: 12),
-                            ),
-                            onPressed: () => setS(() {
-                              merCtl.text = e.key;
-                              if (unitCtl.text.trim().isEmpty) {
-                                unitCtl.text = e.value;
-                              }
-                            }),
-                          ),
-                      ],
-                    ),
-                  ),
+                const SizedBox(height: 8),
+                _merchantField(mer, tr('Merchant ID')),
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
-                  title: const Text('شغالة (لو مقفولة مبتتحسبش ناقصة)'),
-                  value: active,
-                  onChanged: (v) => setS(() => active = v),
+                  title: const Text('إجازة (مش بتتحسب ناقصة)'),
+                  value: off,
+                  onChanged: (v) => setS(() => off = v),
                 ),
-                SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('احتياطي (لا تُحسب ناقصة)'),
-                  value: spare,
-                  onChanged: (v) => setS(() => spare = v),
-                ),
-                if (cur.flag.isNotEmpty)
-                  w.Text(
-                    _flagText(cur.flag),
-                    style: const TextStyle(fontSize: 12),
-                  ),
               ],
             ),
           ),
           actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(c, false),
-              child: const Text('إلغاء'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(c, true),
-              child: const Text('حفظ'),
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')),
+            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('حفظ')),
+          ],
+        ),
+      ),
+    );
+    final tRaw = tid.text, nRaw = name.text.trim(), mRaw = mer.text.replaceAll(RegExp(r'\D'), '');
+    tid.dispose();
+    name.dispose();
+    mer.dispose();
+    if (ok != true) return;
+    String newTid = '';
+    if (tRaw.trim().isNotEmpty) {
+      final t = _cleanTid(tRaw);
+      if (t == null) {
+        _snack('Terminal ID لازم 8 أرقام.');
+        return;
+      }
+      if (_tidTaken(t, m)) {
+        _snack('الـ Terminal ID ده مسجل في ماكينة تانية.');
+        return;
+      }
+      newTid = t;
+    }
+    if (nRaw != m.unit) {
+      m.unit = nRaw;
+      m.lockName = nRaw.isNotEmpty; // اتعدّل يدوي: الفحص ما يغيّرهوش
+    }
+    if (mRaw != m.merchant) {
+      m.merchant = mRaw;
+      m.lockMerch = mRaw.isNotEmpty;
+    }
+    m.tid = newTid;
+    m.status = off ? 'off' : 'active';
+    m.flag = '';
+    m.auto = false;
+    _commit();
+  }
+
+  Future<void> _delete(int i) async {
+    final m = registry[i];
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: w.Text('مسح ماكينة ${i + 1}؟'),
+        content: const Text('اللي بعدها هيتزحزح رقمه. الأسماء القديمة للصور هتتحدث في الفحص الجاي.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: Colors.red),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('مسح'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    registry.remove(m);
+    _commit();
+  }
+
+  // ───── إضافة ماكينة (محجوزة) في مكان معين ─────
+  Future<void> _addAt() async {
+    final pos = TextEditingController(text: '${registry.length + 1}');
+    final name = TextEditingController();
+    final mer = TextEditingController();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('إضافة ماكينة في مكان معين'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: pos,
+                keyboardType: TextInputType.number,
+                decoration: InputDecoration(labelText: tr('في أنهي رقم؟ (اللي بعده هيتزحزح)')),
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                controller: name,
+                textDirection: TextDirection.rtl,
+                decoration: InputDecoration(labelText: tr('اسم الوحدة')),
+              ),
+              const SizedBox(height: 8),
+              _merchantField(mer, tr('Merchant ID (ده اللي بيربطها بالوحدة)')),
+              const SizedBox(height: 8),
+              const Text('هتفضل محجوزة (من غير Terminal ID) لحد ما تظهر في فحص بنفس الـ Merchant ID فتتسجل لوحدها.',
+                  style: TextStyle(fontSize: 12)),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('إضافة')),
+        ],
+      ),
+    );
+    final p = int.tryParse(pos.text.trim()) ?? registry.length + 1;
+    final n = name.text.trim();
+    final d = mer.text.replaceAll(RegExp(r'\D'), '');
+    pos.dispose();
+    name.dispose();
+    mer.dispose();
+    if (ok != true) return;
+    if (n.isEmpty && d.isEmpty) {
+      _snack('اكتب اسم الوحدة أو الـ Merchant ID.');
+      return;
+    }
+    final at = (p - 1).clamp(0, registry.length);
+    registry.insert(at, MachineRow(unit: n, merchant: d, lockName: n.isNotEmpty, lockMerch: d.isNotEmpty));
+    _commit();
+    _snack('اتضافت ماكينة محجوزة رقم ${at + 1}');
+  }
+
+  // ───── لصق عمود واحد (سطر لكل ماكينة بالترتيب) ─────
+  Future<void> _pasteColumn(String kind) async {
+    final title = kind == 'tid' ? 'لصق Terminal IDs' : kind == 'merchant' ? 'لصق Merchant IDs' : 'لصق أسامي الوحدات';
+    final txt = TextEditingController();
+    final start = TextEditingController(text: '1');
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(title),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: start,
+                keyboardType: TextInputType.number,
+                decoration: InputDecoration(labelText: tr('ابدأ من ماكينة رقم')),
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                controller: txt,
+                maxLines: 8,
+                textDirection: kind == 'name' ? TextDirection.rtl : TextDirection.ltr,
+                decoration: InputDecoration(
+                  hintText: tr('سطر لكل ماكينة'),
+                  border: const OutlineInputBorder(),
+                ),
+              ),
+              Align(
+                alignment: AlignmentDirectional.centerStart,
+                child: TextButton.icon(
+                  icon: const Icon(Icons.paste, size: 18),
+                  label: const Text('لصق من الحافظة'),
+                  onPressed: () async {
+                    final d = await Clipboard.getData('text/plain');
+                    if (d?.text != null) txt.text = d!.text!;
+                  },
+                ),
+              ),
+              const Text('السطر الفاضي بيتخطّى (الماكينة بتفضل زي ما هي). لو العمود أطول من القايمة بيتضاف سطور جديدة.',
+                  style: TextStyle(fontSize: 12)),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('تطبيق')),
+        ],
+      ),
+    );
+    final text = txt.text;
+    final s = (int.tryParse(start.text.trim()) ?? 1).clamp(1, registry.length + 1);
+    txt.dispose();
+    start.dispose();
+    if (ok != true) return;
+    final lines = text.split(RegExp(r'\r?\n'));
+    while (lines.isNotEmpty && lines.last.trim().isEmpty) {
+      lines.removeLast();
+    }
+    var idx = s - 1, done = 0, bad = 0;
+    for (final line in lines) {
+      final cur = idx++;
+      final raw = line.trim();
+      if (raw.isEmpty) continue;
+      // لو اتنسخ من إكسيل بأكتر من عمود: ناخد أول خلية
+      final v = raw.contains('\t') ? raw.split('\t').first.trim() : raw;
+      if (v.isEmpty) continue;
+      String? val;
+      if (kind == 'tid') {
+        val = _cleanTid(v);
+      } else if (kind == 'merchant') {
+        final d = v.replaceAll(RegExp(r'\D'), '');
+        val = d.isEmpty ? null : d;
+      } else {
+        val = v;
+      }
+      if (val == null) {
+        bad++;
+        continue;
+      }
+      while (registry.length <= cur) {
+        registry.add(MachineRow());
+      }
+      final m = registry[cur];
+      if (kind == 'tid') {
+        if (_tidTaken(val, m)) {
+          bad++;
+          continue;
+        }
+        m.tid = val;
+        m.auto = false;
+      } else if (kind == 'merchant') {
+        m.merchant = val;
+        m.lockMerch = true;
+      } else {
+        m.unit = val;
+        m.lockName = true;
+      }
+      m.flag = '';
+      done++;
+    }
+    _commit();
+    _snack('اتلصق $done${bad > 0 ? ' • اتخطّى $bad (رقم غلط أو مكرر)' : ''}');
+  }
+
+  // ───── إكسيل احتياطي ─────
+  Future<void> _exportExcel() async {
+    final p = exportRegistryToExcel();
+    if (p == null) {
+      _snack('مقدرتش أعمل الملف.');
+      return;
+    }
+    await Share.shareXFiles([XFile(p)], text: 'نسخة احتياطية: ماكينات A2R');
+  }
+
+  Future<void> _importExcel() async {
+    final yes = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('استيراد من إكسيل'),
+        content: const Text('القايمة الحالية كلها هتتستبدل بالموجود في الملف. تكمّل؟'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('لا')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('كمّل')),
+        ],
+      ),
+    );
+    if (yes != true) return;
+    try {
+      if (!File(settingsPath).existsSync()) {
+        _snack('حط ملف A2R_Settings.xlsx في فولدر التطبيق ($baseDir) الأول.');
+        return;
+      }
+      final ok = importRegistryFromExcel(settingsPath) > 0;
+      _snack(ok ? 'اتستورد ${registry.length} ماكينة.' : 'الملف مفيهوش ماكينات.');
+      if (mounted) setState(() {});
+    } catch (e) {
+      _dbg('import excel error: $e');
+      _snack('فشل الاستيراد.');
+    }
+  }
+
+  // زيادات النسخة الجديدة (من غير ما تغيّر شكل الشاشة): ضغطة طويلة على الماكينة
+  Future<void> _extras(int i) async {
+    final m = registry[i];
+    final v = await showModalBottomSheet<String>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.autorenew),
+              title: w.Text(m.spare ? 'شيلها من الاحتياطي' : 'خليها احتياطي (مش بتتحسب ناقصة)'),
+              onTap: () => Navigator.pop(ctx, 'spare'),
             ),
           ],
         ),
       ),
     );
-    final tidRaw = tidCtl.text.trim();
-    final unit = unitCtl.text.trim();
-    final mer = merCtl.text.replaceAll(RegExp(r'\D'), '');
-    tidCtl.dispose();
-    unitCtl.dispose();
-    merCtl.dispose();
-    if (ok != true) return;
-    var tid = '';
-    if (tidRaw.isNotEmpty) {
-      final t = _cleanTid(tidRaw);
-      if (t == null) {
-        _snack('رقم الترمنل لازم يكون 8 أرقام.');
-        return;
-      }
-      final other = machineByTid(t);
-      if (other != null && !identical(other, cur)) {
-        _snack('الترمنل $t متسجل قبل كده (ماكينة ${registry.indexOf(other) + 1}).');
-        return;
-      }
-      tid = t;
+    if (v == 'spare') {
+      m.spare = !m.spare;
+      _commit();
     }
-    if (tid.isEmpty && unit.isEmpty && mer.isEmpty) {
-      _snack('اكتب الترمنل أو اسم الوحدة أو الـ Merchant ID.');
-      return;
-    }
-    if (unit != cur.unit) cur.lockName = unit.isNotEmpty;
-    if (mer != cur.merchant) cur.lockMerch = mer.isNotEmpty;
-    cur
-      ..tid = tid
-      ..unit = unit
-      ..merchant = mer
-      ..spare = spare
-      ..status = active ? 'active' : 'off'
-      ..flag = '';
-    if (index == null) registry.add(cur);
-    _commit();
-  }
-
-  Future<void> _delete(int i) async {
-    if (!_guard()) return;
-    final m = registry[i];
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (c) => AlertDialog(
-        title: w.Text('حذف ماكينة ${i + 1}؟'),
-        content: w.Text(
-          '${m.tid.isEmpty ? 'مكان محجوز' : 'TID: ${m.tid}'}${m.unit.isNotEmpty ? '\n${m.unit}' : ''}\n'
-          'الماكينات اللي بعدها أرقامها هتقل واحد.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(c, false),
-            child: const Text('إلغاء'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(c, true),
-            child: const Text('حذف'),
-          ),
-        ],
-      ),
-    );
-    if (ok != true) return;
-    registry.removeAt(i);
-    _commit();
-  }
-
-  void _move(int i, int d) {
-    if (!_guard()) return;
-    final j = i + d;
-    if (j < 0 || j >= registry.length) return;
-    final m = registry.removeAt(i);
-    registry.insert(j, m);
-    _commit();
-  }
-
-  Future<void> _export() async {
-    final p = exportRegistryToExcel();
-    if (p == null) {
-      _snack('⚠️ فشل حفظ ملف الإعدادات.');
-      return;
-    }
-    _snack('✅ اتحفظ: $p');
-    try {
-      await Share.shareXFiles([XFile(p)]);
-    } catch (_) {}
-  }
-
-  Future<void> _import() async {
-    if (!_guard()) return;
-    if (!File(settingsPath).existsSync()) {
-      _snack('حط ملف A2R_Settings.xlsx في فولدر التطبيق ($baseDir) الأول.');
-      return;
-    }
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (c) => AlertDialog(
-        title: const Text('استيراد من A2R_Settings.xlsx؟'),
-        content: const Text(
-          'السجل الحالي كله هيتستبدل باللي في الملف (اعمل تصدير الأول لو عايز نسخة).',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(c, false),
-            child: const Text('إلغاء'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(c, true),
-            child: const Text('استيراد'),
-          ),
-        ],
-      ),
-    );
-    if (ok != true) return;
-    final n = importRegistryFromExcel(settingsPath);
-    if (mounted) setState(() {});
-    _snack(n > 0 ? '✅ اتقرا $n سطر' : '⚠️ مفيش ماكينات في الملف أو الملف مش مقروء.');
   }
 
   @override
   Widget build(BuildContext context) {
+    AppSettings.of(context);
     final cs = Theme.of(context).colorScheme;
+    final flagged = registry.where((m) => m.flag.isNotEmpty).length;
+    final reserved = registry.where((m) => m.reserved).length;
     return Scaffold(
       appBar: AppBar(
-        toolbarHeight: 54,
-        title: w.Text(_l(context, 'إدارة الماكينات', 'Manage machines')),
+        title: const Text('إدارة الماكينات'),
         actions: [
-          IconButton(
-            tooltip: _l(context, 'إضافة ماكينة', 'Add machine'),
-            icon: const Icon(Icons.add_circle_outline),
-            onPressed: () => _edit(null),
-          ),
           PopupMenuButton<String>(
             onSelected: (v) {
-              if (v == 'export') _export();
-              if (v == 'import') _import();
+              if (v == 'export') _exportExcel();
+              if (v == 'import') _importExcel();
             },
-            itemBuilder: (c) => const [
-              PopupMenuItem(
-                value: 'export',
-                child: Text('تصدير لـ A2R_Settings.xlsx'),
-              ),
-              PopupMenuItem(
-                value: 'import',
-                child: Text('استيراد من A2R_Settings.xlsx'),
-              ),
+            itemBuilder: (_) => const [
+              PopupMenuItem(value: 'export', child: Text('تصدير نسخة إكسيل (احتياطي)')),
+              PopupMenuItem(value: 'import', child: Text('استيراد من إكسيل')),
             ],
           ),
         ],
       ),
-      body: registry.isEmpty
-          ? Center(
-              child: Padding(
-                padding: const EdgeInsets.all(24),
-                child: w.Text(
-                  'لسه مفيش ماكينات.\n'
-                  'أول فحص تقفيل بيسجّل كل ماكينة تلقائي من الإيصال نفسه (TID + Merchant ID + اسم الوحدة) بترتيب ظهورها، '
-                  'وبعدها تقدر تعدّل الأسماء والترتيب من هنا.\n'
-                  'أو ضيف ماكينة بإيدك (+)، أو استورد ملف A2R_Settings.xlsx من القايمة.',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(color: cs.onSurfaceVariant),
+      body: SafeArea(
+        child: Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(8, 8, 8, 0),
+              child: Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  _mini(Icons.pin, 'لصق Terminal IDs', () => _pasteColumn('tid')),
+                  _mini(Icons.badge_outlined, 'لصق Merchant IDs', () => _pasteColumn('merchant')),
+                  _mini(Icons.drive_file_rename_outline, 'لصق الأسامي', () => _pasteColumn('name')),
+                  _mini(Icons.add_location_alt_outlined, 'إضافة في مكان معين', _addAt, filled: true),
+                ],
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: w.Text(
+                      '${registry.length} ماكينة • ${rowNames.length} وحدة • $reserved محجوزة'
+                      '${flagged > 0 ? ' • $flagged للمراجعة' : ''}',
+                      style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            if (registryWarnings.isNotEmpty)
+              Container(
+                margin: const EdgeInsets.fromLTRB(8, 0, 8, 6),
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: const Color(0x26FF9800),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: Colors.orange),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    for (final t in registryWarnings.take(6)) Text('• $t', style: const TextStyle(fontSize: 12)),
+                    if (registryWarnings.length > 6)
+                      Text('... و${registryWarnings.length - 6} تنبيه تاني', style: const TextStyle(fontSize: 12)),
+                    Align(
+                      alignment: AlignmentDirectional.centerEnd,
+                      child: TextButton(
+                        onPressed: () => setState(registryWarnings.clear),
+                        child: const Text('تمام'),
+                      ),
+                    ),
+                  ],
                 ),
               ),
-            )
-          : ListView.separated(
-              itemCount: registry.length,
-              separatorBuilder: (_, __) => const Divider(height: 1),
-              itemBuilder: (c, i) {
-                final m = registry[i];
-                final off = m.status == 'off';
-                return ListTile(
-                  dense: true,
-                  onTap: () => _edit(i),
-                  leading: CircleAvatar(
-                    radius: 16,
-                    backgroundColor: _unitColor(m.row).withAlpha(40),
-                    child: w.Text(
-                      '${i + 1}',
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.bold,
-                        color: _unitColor(m.row),
+            Expanded(
+              child: registry.isEmpty
+                  ? const Center(
+                      child: Padding(
+                        padding: EdgeInsets.all(24),
+                        child: Text('القايمة فاضية. اعمل فحص أول أو الصق البيانات من فوق.',
+                            textAlign: TextAlign.center),
                       ),
+                    )
+                  : ReorderableListView.builder(
+                      buildDefaultDragHandles: false,
+                      padding: const EdgeInsets.fromLTRB(8, 0, 8, 16),
+                      itemCount: registry.length,
+                      onReorder: (o, n) {
+                        if (n > o) n--;
+                        final m = registry.removeAt(o);
+                        m.unplaced = false;
+                        registry.insert(n, m);
+                        _commit();
+                      },
+                      itemBuilder: (_, i) {
+                        final m = registry[i];
+                        final ft = _flagText(m.flag);
+                        return Card(
+                          key: ObjectKey(m),
+                          margin: const EdgeInsets.symmetric(vertical: 3),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12),
+                            side: BorderSide(color: _unitColor(m.row), width: 1.5),
+                          ),
+                          child: ListTile(
+                            onTap: () => _edit(i),
+                            onLongPress: () => _extras(i),
+                            leading: CircleAvatar(
+                              backgroundColor: _unitColor(m.row),
+                              foregroundColor: Colors.white,
+                              child: w.Text('${i + 1}'),
+                            ),
+                            title: w.Text(
+                              m.reserved ? tr('محجوزة (لسه من غير Terminal ID)') : m.tid,
+                              textDirection: m.reserved ? null : TextDirection.ltr,
+                              style: TextStyle(
+                                  fontWeight: FontWeight.bold,
+                                  color: m.reserved ? cs.onSurfaceVariant : null),
+                            ),
+                            subtitle: w.Text(
+                              '${m.unit.isEmpty ? tr('من غير اسم') : m.unit}'
+                              '${m.merchant.isEmpty ? '' : '\nMerchant: ${m.merchant}'}'
+                              '${m.status == 'off' ? '\n${tr('🏖 إجازة')}' : ''}'
+                              '${m.spare ? '\n${tr('♻️ احتياطي')}' : ''}'
+                              '${ft.isEmpty ? '' : '\n${tr(ft)}'}',
+                              style: const TextStyle(fontSize: 12),
+                            ),
+                            isThreeLine: true,
+                            trailing: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                if (m.flag.isNotEmpty)
+                                  IconButton(
+                                    tooltip: tr('تمام، سيب التنبيه'),
+                                    icon: const Icon(Icons.check_circle_outline, color: Colors.orange),
+                                    onPressed: () {
+                                      m.flag = '';
+                                      _commit();
+                                    },
+                                  ),
+                                IconButton(
+                                  tooltip: tr('مسح'),
+                                  icon: const Icon(Icons.delete_outline),
+                                  onPressed: () => _delete(i),
+                                ),
+                                ReorderableDragStartListener(
+                                  index: i,
+                                  child: const Padding(
+                                    padding: EdgeInsets.all(6),
+                                    child: Icon(Icons.drag_handle),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        );
+                      },
                     ),
-                  ),
-                  title: w.Text(
-                    '${m.unit.isEmpty ? 'وحدة ${m.row}' : m.unit}${m.spare ? ' (احتياطي)' : ''}',
-                    style: TextStyle(
-                      fontWeight: FontWeight.bold,
-                      decoration: off ? TextDecoration.lineThrough : null,
-                    ),
-                  ),
-                  subtitle: w.Text(
-                    '${m.reserved ? 'مكان محجوز' : 'TID: ${m.tid}'}'
-                    '${m.merchant.isNotEmpty ? ' • MID: ${m.merchant}' : ''}'
-                    '${off ? ' • معطّلة (لا تُحسب ناقصة)' : ''}'
-                    '${m.flag.isNotEmpty ? '\n${_flagText(m.flag)}' : ''}',
-                  ),
-                  trailing: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      IconButton(
-                        visualDensity: VisualDensity.compact,
-                        icon: const Icon(Icons.arrow_upward, size: 18),
-                        onPressed: i == 0 ? null : () => _move(i, -1),
-                      ),
-                      IconButton(
-                        visualDensity: VisualDensity.compact,
-                        icon: const Icon(Icons.arrow_downward, size: 18),
-                        onPressed: i == registry.length - 1
-                            ? null
-                            : () => _move(i, 1),
-                      ),
-                      IconButton(
-                        visualDensity: VisualDensity.compact,
-                        icon: const Icon(Icons.delete_outline, size: 18),
-                        onPressed: () => _delete(i),
-                      ),
-                    ],
-                  ),
-                );
-              },
             ),
+          ],
+        ),
+      ),
     );
   }
 }
