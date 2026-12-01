@@ -10,7 +10,7 @@ permissions:
 
 env:
   # غيّر رقم الإصدار من هنا (رقم البناء بيزيد لوحده مع كل بناء)
-  APP_VERSION: "2.0.0"
+  APP_VERSION: "2.1.0"
 
 jobs:
   build:
@@ -1000,10 +1000,26 @@ jobs:
           # ---- رقم الإصدار ----
           sed -i "s/^version: .*/version: ${APP_VERSION}+${GITHUB_RUN_NUMBER}/" pubspec.yaml
           grep -n "^version" pubspec.yaml
-          # ---- أيقونة التطبيق: لو فيه icon.png في الريبو ----
-          if [ -f ../icon.png ]; then
+          # ---- أيقونة التطبيق: icon.png لو موجود، غير كده icon.ico اللي في الريبو (بيتحول لـ PNG) ----
+          if [ ! -f ../icon.png ] && [ -f ../icon.ico ]; then
+            python3 -m pip install --break-system-packages pillow || python3 -m pip install pillow
+            python3 - <<'EOP'
+          from PIL import Image
+          im = Image.open('../icon.ico')
+          try:
+              im.size = max(im.ico.sizes())
+              im.load()
+          except Exception:
+              pass
+          im = im.convert('RGBA').resize((1024, 1024), Image.LANCZOS)
+          im.save('../icon_from_ico.png')
+          EOP
+          fi
+          ICON_SRC=""
+          if [ -f ../icon.png ]; then ICON_SRC=../icon.png; elif [ -f ../icon_from_ico.png ]; then ICON_SRC=../icon_from_ico.png; fi
+          if [ -n "$ICON_SRC" ]; then
             mkdir -p assets
-            cp ../icon.png assets/icon.png
+            cp "$ICON_SRC" assets/icon.png
             flutter pub add --dev flutter_launcher_icons
             printf '\nflutter_launcher_icons:\n  android: true\n  ios: false\n  image_path: "assets/icon.png"\n' >> pubspec.yaml
             dart run flutter_launcher_icons
