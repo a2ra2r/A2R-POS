@@ -17,15 +17,16 @@ import 'package:permission_handler/permission_handler.dart';
 import 'package:printing/printing.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:file_picker/file_picker.dart';
-import 'package:excel/excel.dart' as ex;
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await appSettings.load();
   await prepareDefaultFiles();
+  migrateCountDefaultsV2();
   FlutterError.onError = (d) {
-    _dbg('FLUTTER_ERROR ${d.exceptionAsString()}');
+    _dbg(
+      'FLUTTER_ERROR ${d.exceptionAsString()}\n${(d.stack?.toString() ?? '').split('\n').take(8).join('\n')}',
+    );
     FlutterError.presentError(d);
   };
   WidgetsBinding.instance.platformDispatcher.onError = (e, st) {
@@ -66,35 +67,53 @@ bool _plausibleDay(String? d, String? m) {
   if (di == null || mi == null) return false;
   final n = DateTime.now();
   final dt = DateTime(n.year, mi, di);
-  return !dt.isAfter(DateTime(n.year, n.month, n.day).add(const Duration(days: 1)));
+  return !dt.isAfter(
+    DateTime(n.year, n.month, n.day).add(const Duration(days: 1)),
+  );
+}
+
+// قراءة مقطوعة للتاريخ (1.11 بدل 18.11): نفس الشهر واليوم المقروء بداية اليوم الأغلب
+bool _truncatedDay(String a, String main) {
+  final pa = a.split('.'), pm = main.split('.');
+  if (pa.length != 2 || pm.length != 2) return false;
+  return pa[1] == pm[1] &&
+      pa[0].length < pm[0].length &&
+      pm[0].startsWith(pa[0]);
 }
 
 bool _pageEnd(Object e) => e.toString().contains('Invalid page index');
 
 // قراءة OCR بحد أقصى للوقت: لو ML Kit علّق على صفحة، الصفحة دي بس بتفشل والعد بيكمّل
 Future<RecognizedText> _ocr(TextRecognizer rec, String path, {int secs = 90}) =>
-    rec.processImage(InputImage.fromFilePath(path)).timeout(Duration(seconds: secs));
+    rec
+        .processImage(InputImage.fromFilePath(path))
+        .timeout(Duration(seconds: secs));
 
 // سجل تشخيصي بيتكتب في id_debug.txt (بيساعد نعرف ليه ملف اتخطّى أو التطبيق خرج)
 void _dbg(String m) {
   try {
     final t = DateTime.now().toIso8601String().substring(11, 19);
-    File('$baseDir/id_debug.txt').writeAsStringSync('[$t] $m\n', mode: FileMode.append);
+    File('$baseDir/id_debug.txt')
+        .writeAsStringSync('[$t] $m\n', mode: FileMode.append);
   } catch (_) {}
 }
 
-// ملف النتيجة اللي التطبيق نفسه بيطلّعه (نتيجة 5.11.pdf) بس، مش أي اسم تاني
-bool _isAppReportName(String n) => RegExp(
-        r'^(نتيجه|ناتج|الاسكندريه)\s*(\d{1,2}[.\-_]\d{1,2}|اليوم)(\s*\(\d+\))?\.pdf$')
-    .hasMatch(_normAr(n));
+// اسم ملفات الإخراج: "نتيجة 5.11.pdf" / "نتيجة 5.11.xlsx"
+const String kOutPrefix = 'نتيجة';
+bool _isOutName(String n) => _normAr(n).contains('نتيجه');
 
-// أي ملف إخراج طلّعه التطبيق (إكسيل أو PDF): "نتيجة 5.11.xlsx" (والاسم القديم لسه متعرّف عليه)
-bool _isOutputFileName(String n) => RegExp(
-        r'^(نتيجه|ناتج|الاسكندريه)\s*(\d{1,2}[.\-_]\d{1,2}|اليوم)(\s*\(\d+\))?\.(pdf|xlsx)$')
-    .hasMatch(_normAr(n));
+// ملف التقفيل اللي التطبيق نفسه بيطلّعه (نتيجة 5.11.pdf) بس
+bool _isAppReportName(String n) => RegExp(
+  r'^نتيجه\s*(\d{1,2}[.\-_]\d{1,2}|اليوم)(?:_v[1-9]\d*|\s*\(\d+\))?\.pdf$',
+).hasMatch(_normAr(n));
 
 // ───────── عناصر واجهة مدمجة (علشان الشاشة ما تبقاش زحمة) ─────────
-Widget _mini(IconData icon, String label, VoidCallback? onPressed, {bool filled = false}) {
+Widget _mini(
+  IconData icon,
+  String label,
+  VoidCallback? onPressed, {
+  bool filled = false,
+}) {
   const pad = WidgetStatePropertyAll(EdgeInsets.symmetric(horizontal: 12));
   const size = WidgetStatePropertyAll(Size(0, 36));
   const txt = WidgetStatePropertyAll(TextStyle(fontSize: 13));
@@ -107,125 +126,381 @@ Widget _mini(IconData icon, String label, VoidCallback? onPressed, {bool filled 
   );
   final ic = Icon(icon, size: 18);
   return filled
-      ? FilledButton.tonalIcon(onPressed: onPressed, icon: ic, label: Text(label), style: st)
-      : OutlinedButton.icon(onPressed: onPressed, icon: ic, label: Text(label), style: st);
+      ? FilledButton.tonalIcon(
+          onPressed: onPressed,
+          icon: ic,
+          label: Text(label),
+          style: st,
+        )
+      : OutlinedButton.icon(
+          onPressed: onPressed,
+          icon: ic,
+          label: Text(label),
+          style: st,
+        );
 }
 
-Widget _periodRow(int days, bool busy, void Function(int) onPick) => Row(
-      children: [
-        const Text('الفترة', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
-        const SizedBox(width: 10),
-        Expanded(
-          child: Wrap(
-            spacing: 6,
-            children: [
-              for (final o in const [
-                [0, 'اليوم'],
-                [1, 'يومين'],
-                [2, '3 أيام'],
-                [-1, 'الكل'],
-              ])
-                ChoiceChip(
-                  label: Text(o[1] as String, style: const TextStyle(fontSize: 13)),
-                  visualDensity: VisualDensity.compact,
-                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  selected: days == o[0],
-                  onSelected: busy ? null : (_) => onPick(o[0] as int),
+// ───────── شرائح المصدر / الفترة / الإخراج (بدل القسم القابل للفتح) ─────────
+// كل شريحة بتفتح قايمة سفلية. مستخدمة في تاب التقفيل وتاب إيصالات الدفع.
+Future<void> _sheet(BuildContext context, String title, List<Widget> children) {
+  return showModalBottomSheet<void>(
+    context: context,
+    showDragHandle: true,
+    isScrollControlled: true,
+    builder: (c) => SafeArea(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(8, 0, 8, 12),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+              child: Text(
+                title,
+                style: const TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.bold,
                 ),
-            ],
-          ),
-        ),
-      ],
-    );
-
-Widget _filterRow(bool reviewOnly, int all, int review, void Function(bool) onPick) => Row(
-      children: [
-        const Text('عرض', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
-        const SizedBox(width: 10),
-        Expanded(
-          child: Wrap(
-            spacing: 6,
-            children: [
-              ChoiceChip(
-                label: Text('الكل ($all)', style: const TextStyle(fontSize: 13)),
-                visualDensity: VisualDensity.compact,
-                materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                selected: !reviewOnly,
-                onSelected: (_) => onPick(false),
               ),
-              ChoiceChip(
-                label: Text('مراجعة ($review)', style: const TextStyle(fontSize: 13)),
-                visualDensity: VisualDensity.compact,
-                materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                selected: reviewOnly,
-                onSelected: (_) => onPick(true),
-              ),
-            ],
-          ),
+            ),
+            ...children,
+          ],
         ),
-      ],
-    );
-
-// أيقونة صغيرة جنب صف المسار (فتح / نقل)
-Widget _pathAct(IconData icon, String ar, String en, VoidCallback? onTap) => Builder(
-      builder: (c) => IconButton(
-        tooltip: _l(c, ar, en),
-        icon: Icon(icon, size: 18),
-        visualDensity: VisualDensity.compact,
-        padding: EdgeInsets.zero,
-        constraints: const BoxConstraints.tightFor(width: 32, height: 32),
-        onPressed: onTap,
       ),
-    );
-
-Widget _pathRow(IconData icon, String label, String path, VoidCallback? onPick,
-    {VoidCallback? onReset, List<Widget> actions = const []}) {
-  final bs = TextButton.styleFrom(
-    visualDensity: VisualDensity.compact,
-    padding: const EdgeInsets.symmetric(horizontal: 8),
-    minimumSize: const Size(0, 32),
-    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+    ),
   );
-  return GestureDetector(
-    behavior: HitTestBehavior.opaque,
-    onLongPress: onReset, // ضغطة مطوّلة = رجوع للافتراضي
-    child: Row(
+}
+
+Widget _choiceTile(
+  BuildContext c, {
+  required bool selected,
+  required String title,
+  String? subtitle,
+  required VoidCallback onTap,
+  IconData? icon,
+}) {
+  final cs = Theme.of(c).colorScheme;
+  return ListTile(
+    leading: Icon(
+      selected ? Icons.radio_button_checked : Icons.radio_button_unchecked,
+      color: selected ? cs.primary : cs.onSurfaceVariant,
+    ),
+    title: Row(
       children: [
-        Icon(icon, size: 18),
-        const SizedBox(width: 8),
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Builder(
-                builder: (c) => Text(label,
-                    style: TextStyle(fontSize: 11, color: Theme.of(c).colorScheme.onSurfaceVariant)),
-              ),
-              Text(path,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  textDirection: TextDirection.ltr,
-                  style: const TextStyle(fontSize: 12)),
-            ],
+        if (icon != null) ...[Icon(icon, size: 18), const SizedBox(width: 6)],
+        Flexible(child: Text(title)),
+      ],
+    ),
+    subtitle: subtitle == null
+        ? null
+        : Text(
+            subtitle,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            textDirection: TextDirection.ltr,
+            style: const TextStyle(fontSize: 12),
+          ),
+    onTap: onTap,
+  );
+}
+
+Widget _sourceChips(
+  BuildContext context, {
+  required bool busy,
+  required int days,
+  required void Function(int) onDays,
+  required String periodLabel,
+  required String? sourcePath, // null = واتساب (تلقائي)
+  required VoidCallback onPickSource,
+  required VoidCallback onUseWhatsApp,
+}) {
+  final cs = Theme.of(context).colorScheme;
+  final customSrc = sourcePath != null;
+
+  Widget chip(
+    IconData icon,
+    String label,
+    bool highlight,
+    VoidCallback onTap,
+  ) => ActionChip(
+    avatar: Icon(icon, size: 18),
+    label: Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Flexible(
+          child: Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(fontSize: 13),
           ),
         ),
-        ...actions,
-        if (onReset != null) _pathAct(Icons.settings_backup_restore, 'رجوع للافتراضي', 'Back to default', onReset),
-        TextButton(onPressed: onPick, style: bs, child: const Text('تغيير')),
+        const SizedBox(width: 2),
+        const Icon(Icons.arrow_drop_down, size: 18),
+      ],
+    ),
+    backgroundColor: highlight ? cs.secondaryContainer : null,
+    visualDensity: VisualDensity.compact,
+    materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+    onPressed: busy ? null : onTap,
+  );
+
+  void srcSheet() => _sheet(context, _l(context, 'المصدر', 'Source'), [
+    Builder(
+      builder: (c) => _choiceTile(
+        c,
+        selected: !customSrc,
+        icon: Icons.chat,
+        title: _l(c, 'واتساب (تلقائي)', 'WhatsApp (auto)'),
+        onTap: () {
+          Navigator.pop(c);
+          if (customSrc) onUseWhatsApp();
+        },
+      ),
+    ),
+    Builder(
+      builder: (c) => _choiceTile(
+        c,
+        selected: customSrc,
+        icon: Icons.folder_open,
+        title: customSrc
+            ? _l(c, 'فولدر تاني', 'Another folder')
+            : _l(c, 'فولدر تاني…', 'Another folder…'),
+        subtitle: sourcePath,
+        onTap: () {
+          Navigator.pop(c);
+          onPickSource();
+        },
+      ),
+    ),
+  ]);
+
+  void periodSheet() => _sheet(context, _l(context, 'الفترة', 'Period'), [
+    for (final o in const [
+      [0, 'اليوم', 'Today'],
+      [1, 'يومين', '2 days'],
+      [2, '3 أيام', '3 days'],
+      [-1, 'الكل', 'All'],
+    ])
+      Builder(
+        builder: (c) => _choiceTile(
+          c,
+          selected: days == o[0],
+          title: _l(c, o[1] as String, o[2] as String),
+          onTap: () {
+            Navigator.pop(c);
+            onDays(o[0] as int);
+          },
+        ),
+      ),
+  ]);
+
+  return Padding(
+    padding: const EdgeInsets.symmetric(vertical: 4),
+    child: Wrap(
+      spacing: 6,
+      runSpacing: 0,
+      children: [
+        chip(
+          customSrc ? Icons.folder_open : Icons.chat,
+          customSrc ? baseName(sourcePath!) : _l(context, 'واتساب', 'WhatsApp'),
+          customSrc,
+          srcSheet,
+        ),
+        chip(Icons.date_range, periodLabel, false, periodSheet),
       ],
     ),
   );
 }
 
-Widget _settingsCard(List<Widget> children) => Card(
-      margin: const EdgeInsets.only(bottom: 6),
+// كارت فولدر الإخراج: أيقونة ملوّنة + اسم الفولدر + شارة "افتراضي" + زر فتح
+Widget _outputCard(
+  BuildContext context, {
+  required bool busy,
+  required String outPath,
+  required bool outIsDefault,
+  required VoidCallback onPickOut,
+  required VoidCallback onUseDefaultOut,
+  required VoidCallback onOpenOut,
+}) {
+  final cs = Theme.of(context).colorScheme;
+  void outSheet() =>
+      _sheet(context, _l(context, 'فولدر الإخراج', 'Output folder'), [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+          child: SelectableText(
+            outPath,
+            textDirection: TextDirection.ltr,
+            style: const TextStyle(fontSize: 12),
+          ),
+        ),
+        Builder(
+          builder: (c) => ListTile(
+            leading: const Icon(Icons.edit_location_alt_outlined),
+            title: Text(_l(c, 'تغيير الفولدر', 'Change folder')),
+            onTap: () {
+              Navigator.pop(c);
+              onPickOut();
+            },
+          ),
+        ),
+        if (!outIsDefault)
+          Builder(
+            builder: (c) => ListTile(
+              leading: const Icon(Icons.settings_backup_restore),
+              title: Text(
+                _l(c, 'رجوع للفولدر الافتراضي', 'Back to default folder'),
+              ),
+              onTap: () {
+                Navigator.pop(c);
+                onUseDefaultOut();
+              },
+            ),
+          ),
+      ]);
+  return Card(
+    margin: const EdgeInsets.only(top: 2, bottom: 4),
+    elevation: 0,
+    color: cs.surfaceContainerHighest.withAlpha(110),
+    clipBehavior: Clip.antiAlias,
+    child: InkWell(
+      onTap: busy ? null : outSheet,
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(10, 6, 10, 2),
-        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: children),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        child: Row(
+          children: [
+            CircleAvatar(
+              radius: 18,
+              backgroundColor: cs.primaryContainer,
+              child: Icon(
+                Icons.drive_file_move_outline,
+                size: 20,
+                color: cs.onPrimaryContainer,
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    _l(context, 'فولدر الإخراج', 'Output folder'),
+                    style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
+                  ),
+                  Row(
+                    children: [
+                      Flexible(
+                        child: Text(
+                          baseName(outPath),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          textDirection: TextDirection.ltr,
+                          style: const TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ),
+                      if (outIsDefault) ...[
+                        const SizedBox(width: 6),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 1,
+                          ),
+                          decoration: BoxDecoration(
+                            color: _tintBg(context, Colors.green),
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: Text(
+                            _l(context, 'افتراضي', 'Default'),
+                            style: TextStyle(
+                              fontSize: 10,
+                              color: _tintFg(context, Colors.green),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ],
+              ),
+            ),
+            IconButton.filledTonal(
+              tooltip: _l(context, 'فتح الفولدر', 'Open folder'),
+              icon: const Icon(Icons.open_in_new, size: 18),
+              visualDensity: VisualDensity.compact,
+              onPressed: busy ? null : onOpenOut,
+            ),
+            const SizedBox(width: 2),
+            TextButton(
+              onPressed: busy ? null : outSheet,
+              style: TextButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+              ),
+              child: Text(_l(context, 'تغيير', 'Change')),
+            ),
+          ],
+        ),
       ),
-    );
+    ),
+  );
+}
 
-Widget _switchRow(String label, bool v, void Function(bool)? onChanged) => SwitchListTile(
+// كارت الإعدادات مطوي في سطر ملخّص واحد (المصدر • الفترة • المخرجات) وبالضغط عليه يفتح بكل الإعدادات
+Widget _settingsCollapsed(
+  BuildContext context,
+  String summary,
+  List<Widget> children,
+) {
+  final cs = Theme.of(context).colorScheme;
+  return Container(
+    margin: const EdgeInsets.only(bottom: 6),
+    clipBehavior: Clip.antiAlias,
+    decoration: BoxDecoration(
+      color: cs.surfaceContainerLow,
+      borderRadius: BorderRadius.circular(14),
+      border: Border.all(color: cs.outlineVariant),
+    ),
+    child: Theme(
+      data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+      child: ExpansionTile(
+        tilePadding: const EdgeInsets.symmetric(horizontal: 10),
+        childrenPadding: const EdgeInsets.fromLTRB(10, 0, 10, 6),
+        dense: true,
+        maintainState: true,
+        shape: const Border(),
+        collapsedShape: const Border(),
+        leading: Container(
+          width: 30,
+          height: 30,
+          decoration: BoxDecoration(
+            color: cs.primary.withAlpha(34),
+            borderRadius: BorderRadius.circular(9),
+          ),
+          child: Icon(Icons.tune_rounded, size: 18, color: cs.primary),
+        ),
+        title: Text(
+          summary,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500),
+        ),
+        children: [
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: children,
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
+Widget _switchRow(String label, bool v, void Function(bool)? onChanged) =>
+    SwitchListTile(
       dense: true,
       visualDensity: VisualDensity.compact,
       contentPadding: EdgeInsets.zero,
@@ -235,15 +510,24 @@ Widget _switchRow(String label, bool v, void Function(bool)? onChanged) => Switc
     );
 
 // قايمة طرق العد: مطوية، بتفتحها بالضغط وتختار اللي عايزه. الديفولت = الأسرع (سريع متوازي).
-Widget _countMethodsPanel({required bool busy, required VoidCallback onChanged}) {
-  Widget radio(String label, String sub, bool sel, VoidCallback onTap) => ListTile(
+Widget _countMethodsPanel({
+  required bool busy,
+  required VoidCallback onChanged,
+}) {
+  Widget radio(String label, String sub, bool sel, VoidCallback onTap) =>
+      ListTile(
         dense: true,
         visualDensity: VisualDensity.compact,
         contentPadding: EdgeInsets.zero,
         enabled: !busy,
-        leading: Icon(sel ? Icons.radio_button_checked : Icons.radio_button_unchecked, size: 20),
+        leading: Icon(
+          sel ? Icons.radio_button_checked : Icons.radio_button_unchecked,
+          size: 20,
+        ),
         title: Text(label, style: const TextStyle(fontSize: 13)),
-        subtitle: sub.isEmpty ? null : Text(sub, style: const TextStyle(fontSize: 11)),
+        subtitle: sub.isEmpty
+            ? null
+            : Text(sub, style: const TextStyle(fontSize: 11)),
         onTap: busy
             ? null
             : () {
@@ -251,13 +535,16 @@ Widget _countMethodsPanel({required bool busy, required VoidCallback onChanged})
                 onChanged();
               },
       );
-  Widget chk(String label, String sub, bool v, void Function(bool) set) => CheckboxListTile(
+  Widget chk(String label, String sub, bool v, void Function(bool) set) =>
+      CheckboxListTile(
         dense: true,
         visualDensity: VisualDensity.compact,
         contentPadding: EdgeInsets.zero,
         controlAffinity: ListTileControlAffinity.leading,
         title: Text(label, style: const TextStyle(fontSize: 13)),
-        subtitle: sub.isEmpty ? null : Text(sub, style: const TextStyle(fontSize: 11)),
+        subtitle: sub.isEmpty
+            ? null
+            : Text(sub, style: const TextStyle(fontSize: 11)),
         value: v,
         onChanged: busy
             ? null
@@ -267,9 +554,12 @@ Widget _countMethodsPanel({required bool busy, required VoidCallback onChanged})
               },
       );
   Widget head(String t) => Padding(
-        padding: const EdgeInsets.only(top: 8, bottom: 2),
-        child: Text(t, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
-      );
+    padding: const EdgeInsets.only(top: 8, bottom: 2),
+    child: Text(
+      t,
+      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
+    ),
+  );
   const engines = <String>['سريع متوازي', 'سريع عادي', 'دقيق'];
   return Builder(
     builder: (context) => Theme(
@@ -278,22 +568,72 @@ Widget _countMethodsPanel({required bool busy, required VoidCallback onChanged})
         tilePadding: EdgeInsets.zero,
         childrenPadding: const EdgeInsets.only(bottom: 8),
         dense: true,
-        title: Text('طرق العد • ${engines[countEngine]} • طريقة $countMethod', style: const TextStyle(fontSize: 13)),
+        title: Text(
+          'طرق العد • ${engines[countEngine]} • طريقة $countMethod',
+          style: const TextStyle(fontSize: 13),
+        ),
         children: [
           head('محرك العد (اختار واحد)'),
-          radio('⚡ سريع متوازي (الأسرع - الافتراضي)', 'بيقرا صفحتين مع بعض من صور الـ PDF مباشرة', countEngine == 0, () => setCountEngine(0)),
-          radio('سريع عادي', 'نفس السريع بس صفحة ورا صفحة (أخف على الذاكرة)', countEngine == 1, () => setCountEngine(1)),
+          radio(
+            '⚡ سريع متوازي (الأسرع - الافتراضي)',
+            'بيقرا صفحتين مع بعض من صور الـ PDF مباشرة',
+            countEngine == 0,
+            () => setCountEngine(0),
+          ),
+          radio(
+            'سريع عادي',
+            'نفس السريع بس صفحة ورا صفحة (أخف على الذاكرة)',
+            countEngine == 1,
+            () => setCountEngine(1),
+          ),
+          if (countEngine == 0)
+            chk(
+              '3 قرّايين بدل 2 (تجريبي)',
+              'أسرع على الموبايلات القوية، وبياخد ذاكرة أكتر. لو التطبيق قفل شيله',
+              par3Count,
+              setPar3Count,
+            ),
           head('العدد المعروض بيتحسب بـ (اختار واحدة)'),
-          radio('طريقة 3: تسلسل رأسي (الأساسية)', 'شعار ← Terminal ← RRN ← AMOUNT ← Approved', countMethod == 3, () => setCountMethod(3)),
-          radio('طريقة 2: علامات الدفع بس', 'RRN / AMOUNT / Approved', countMethod == 2, () => setCountMethod(2)),
-          radio('طريقة 1: أكبر علامة', 'أكتر علامة متكررة في كل عمود', countMethod == 1, () => setCountMethod(1)),
+          radio(
+            'طريقة 3: تسلسل رأسي (الافتراضية)',
+            'شعار ← Terminal ← RRN ← AMOUNT ← Approved',
+            countMethod == 3,
+            () => setCountMethod(3),
+          ),
+          radio(
+            'طريقة 2: علامات الدفع بس',
+            'RRN / AMOUNT / Approved',
+            countMethod == 2,
+            () => setCountMethod(2),
+          ),
+          radio(
+            'طريقة 1: أكبر علامة',
+            'أكتر علامة متكررة في كل عمود',
+            countMethod == 1,
+            () => setCountMethod(1),
+          ),
           head('إضافات (علّم على اللي عايزه)'),
-          chk('تدقيق مزدوج لآخر صفحة', 'قراءة تانية بصورة محسّنة - أدق وأبطأ شوية', dualCount, (v) {
-            dualCount = v;
-            _saveCfgKey('dualCount', v);
-          }),
-          chk('إعادة فحص الصفحات المشكوك فيها', 'إزالة الخط الأحمر + عدّ المستطيلات (بتشتغل بس لما الطرق تختلف)', redFixCount, setRedFixCount),
-          chk('حماية الزيادة (+1)', 'صفحة كاملة عددها أكتر بواحد والعلامات متفقة على الأقل = بتتصحح', consensusGuard, setConsensusGuard),
+          chk(
+            'تدقيق مزدوج لآخر صفحة',
+            'قراءة تانية بصورة محسّنة - أدق وأبطأ شوية',
+            dualCount,
+            (v) {
+              dualCount = v;
+              _saveCfgKey('dualCount', v);
+            },
+          ),
+          chk(
+            'إعادة فحص الصفحات المشكوك فيها',
+            'إزالة الخط الأحمر + عدّ المستطيلات (بتشتغل بس لما الطرق تختلف)',
+            redFixCount,
+            setRedFixCount,
+          ),
+          chk(
+            'حماية الزيادة (+1)',
+            'صفحة كاملة عددها أكتر بواحد والعلامات متفقة على الأقل = بتتصحح',
+            consensusGuard,
+            setConsensusGuard,
+          ),
           Align(
             alignment: AlignmentDirectional.centerStart,
             child: TextButton.icon(
@@ -304,7 +644,10 @@ Widget _countMethodsPanel({required bool busy, required VoidCallback onChanged})
                       onChanged();
                     },
               icon: const Icon(Icons.restart_alt, size: 18),
-              label: const Text('رجوع للإعدادات الافتراضية (الأسرع)', style: TextStyle(fontSize: 12)),
+              label: const Text(
+                'رجوع للإعدادات الافتراضية',
+                style: TextStyle(fontSize: 12),
+              ),
             ),
           ),
         ],
@@ -314,38 +657,76 @@ Widget _countMethodsPanel({required bool busy, required VoidCallback onChanged})
 }
 
 Widget _statusBox(String text) => Builder(
-      builder: (c) => Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-        decoration: BoxDecoration(
-          color: Theme.of(c).colorScheme.surfaceContainerHighest,
-          borderRadius: BorderRadius.circular(8),
+  builder: (c) => Container(
+    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+    decoration: BoxDecoration(
+      color: Theme.of(c).colorScheme.surfaceContainerLow,
+      borderRadius: BorderRadius.circular(12),
+      border: Border.all(color: Theme.of(c).colorScheme.outlineVariant),
+    ),
+    child: Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(top: 1),
+          child: Icon(
+            Icons.info_outline_rounded,
+            size: 16,
+            color: Theme.of(c).colorScheme.primary,
+          ),
         ),
-        child: Text(text, style: const TextStyle(fontSize: 13)),
-      ),
-    );
+        const SizedBox(width: 8),
+        Expanded(child: Text(text, style: const TextStyle(fontSize: 12.5))),
+      ],
+    ),
+  ),
+);
 
 // ───────── نقل/نسخ ملفات لفولدر بيختاره المستخدم من متصفح ملفات التليفون ─────────
 // بيرجّع خريطة (المسار القديم ← الجديد) للملفات اللي اتنقلت/اتنسخت، أو null لو اتلغى
-Future<Map<String, String>?> transferFilesViaPicker(BuildContext context, List<String> paths) async {
+String _todayFolderName() {
+  final n = DateTime.now();
+  return '${n.day}.${n.month}';
+}
+
+Future<Map<String, String>?> transferFilesViaPicker(
+  BuildContext context,
+  List<String> paths, {
+  String? forceMode,
+  bool allowMove = true,
+}) async {
   final existing = paths.where((p) => File(p).existsSync()).toList();
   if (existing.isEmpty) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('مفيش ملفات جاهزة للنقل.')),
-    );
+    ScaffoldMessenger.of(context)
+        .showSnackBar(const SnackBar(content: Text('مفيش ملفات جاهزة للنقل.')));
     return null;
   }
-  final mode = await showDialog<String>(
-    context: context,
-    builder: (c) => AlertDialog(
-      title: const Text('نقل الملفات'),
-      content: Text('${existing.length} ملف. اختار فولدر من التليفون، وبعدين الملفات تتنقل أو تتنسخ ليه.'),
-      actions: [
-        TextButton(onPressed: () => Navigator.pop(c), child: const Text('إلغاء')),
-        TextButton(onPressed: () => Navigator.pop(c, 'copy'), child: const Text('نسخ')),
-        FilledButton(onPressed: () => Navigator.pop(c, 'move'), child: const Text('نقل')),
-      ],
-    ),
-  );
+  final mode =
+      forceMode ??
+      await showDialog<String>(
+        context: context,
+        builder: (c) => AlertDialog(
+          title: const Text('نقل الملفات'),
+          content: Text(
+            '${existing.length} ملف. اختار مكان من التليفون، وهيتعمل فيه فولدر بتاريخ النهارده (${_todayFolderName()}) والملفات تتحط جواه.'
+            '${allowMove ? '' : '\n\nالنقل هيتفعل لما العد يخلص. دلوقتي النسخ بس.'}',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(c),
+              child: const Text('إلغاء'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(c, 'copy'),
+              child: const Text('نسخ'),
+            ),
+            FilledButton(
+              onPressed: allowMove ? () => Navigator.pop(c, 'move') : null,
+              child: const Text('نقل'),
+            ),
+          ],
+        ),
+      );
   if (mode == null) return null;
   try {
     if (!await Permission.manageExternalStorage.isGranted) {
@@ -356,14 +737,21 @@ Future<Map<String, String>?> transferFilesViaPicker(BuildContext context, List<S
   String? dir;
   var fallback = false;
   try {
-    final handlers = _toHandlers(await _chan.invokeMethod<List<dynamic>>('folderPickHandlers'));
+    final handlers = _toHandlers(
+      await _chan.invokeMethod<List<dynamic>>('folderPickHandlers'),
+    );
     if (!context.mounted) return null;
     final picked = await chooseHandler(
       context,
       title: 'افتح بإيه عشان تختار الفولدر؟ (فيه زر إنشاء فولدر جديد)',
       handlers: handlers,
       prefKey: 'dest_folder_picker',
-      systemOption: <String, String>{'pkg': '', 'cls': '', 'kind': 'tree', 'label': 'متصفح ملفات النظام'},
+      systemOption: <String, String>{
+        'pkg': '',
+        'cls': '',
+        'kind': 'tree',
+        'label': 'متصفح ملفات النظام',
+      },
     );
     if (picked == null) return null;
     final r = await _chan.invokeMethod<String>('pickFolderWith', {
@@ -388,6 +776,13 @@ Future<Map<String, String>?> transferFilesViaPicker(BuildContext context, List<S
     );
   }
   if (dir == null) return null;
+  // فولدر بتاريخ النهارده (مثلاً 14.11) جوا المكان اللي اخترته، والملفات بتتحط جواه
+  final folderName = _todayFolderName();
+  try {
+    final sub = Directory('$dir/$folderName');
+    if (!sub.existsSync()) sub.createSync(recursive: true);
+    dir = sub.path;
+  } catch (_) {}
   final done = <String, String>{};
   var failed = 0;
   for (final p in existing) {
@@ -415,28 +810,41 @@ Future<Map<String, String>?> transferFilesViaPicker(BuildContext context, List<S
     }
   }
   if (context.mounted) {
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-      content: Text(
-          '${mode == 'move' ? 'اتنقل' : 'اتنسخ'} ${done.length} ملف${failed > 0 ? ' • فشل $failed' : ''}'),
-    ));
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          '${mode == 'move' ? 'اتنقل' : 'اتنسخ'} ${done.length} ملف لفولدر $folderName${failed > 0 ? ' • فشل $failed' : ''}',
+        ),
+      ),
+    );
   }
   return done;
 }
 
-Widget _bottomBar(Widget button, {bool busy = false, double? progress}) => Material(
-      elevation: 6,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(8, 6, 8, 6),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (busy)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 6),
-                child: LinearProgressIndicator(value: (progress ?? 0) > 0 ? progress : null),
-              ),
-            SizedBox(height: 44, width: double.infinity, child: button),
-          ],
+Widget _bottomBar(Widget button, {bool busy = false, double? progress}) =>
+    Builder(
+      builder: (c) => Material(
+        color: Theme.of(c).colorScheme.surface,
+        elevation: 0,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (busy)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 6),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(4),
+                    child: LinearProgressIndicator(
+                      minHeight: 4,
+                      value: (progress ?? 0) > 0 ? progress : null,
+                    ),
+                  ),
+                ),
+              SizedBox(height: 50, width: double.infinity, child: button),
+            ],
+          ),
         ),
       ),
     );
@@ -451,53 +859,92 @@ Widget _scanBar({
   required String thisLabel,
   required VoidCallback onScanThis,
   double? progress,
-}) =>
-    ValueListenableBuilder<int>(
-      valueListenable: chainStep,
-      builder: (c, step, _) {
-        final Widget child;
-        if (busy) {
-          final stepTxt = step == 1
-              ? ' • الباتشات (1 من 2)'
-              : step == 2
-                  ? ' • الملفات (2 من 2)'
-                  : '';
-          child = FilledButton.icon(
-            onPressed: stopReq ? null : onStop,
-            style: FilledButton.styleFrom(
-                backgroundColor: Colors.red.shade700, foregroundColor: Colors.white),
-            icon: const Icon(Icons.stop),
-            label: Text(stopReq ? 'جاري الإيقاف...' : 'إيقاف$stepTxt'),
-          );
-        } else {
-          child = Row(
-            children: [
-              Expanded(
-                flex: 3,
-                child: FilledButton.icon(
-                  onPressed: chainRunning ? null : onScanThis,
-                  icon: const Icon(Icons.play_arrow),
-                  label: Text(thisLabel),
+}) => ValueListenableBuilder<int>(
+  valueListenable: chainStep,
+  builder: (c, step, _) {
+    final Widget child;
+    if (busy) {
+      final stepTxt = step == 1
+          ? ' • التقفيل (1 من 2)'
+          : step == 2
+          ? ' • إيصالات الدفع (2 من 2)'
+          : '';
+      final pct = (progress != null && progress > 0)
+          ? ' • ${(progress * 100).round()}%'
+          : '';
+      child = FilledButton.icon(
+        onPressed: stopReq ? null : onStop,
+        style: FilledButton.styleFrom(
+          minimumSize: const Size(0, 50),
+          backgroundColor: Theme.of(c).colorScheme.error,
+          foregroundColor: Theme.of(c).colorScheme.onError,
+        ),
+        icon: const Icon(Icons.stop),
+        label: Text(stopReq ? 'جاري الإيقاف...' : 'إيقاف$stepTxt$pct'),
+      );
+    } else {
+      child = Row(
+        children: [
+          Expanded(
+            flex: 1,
+            child: FilledButton.icon(
+              onPressed: chainRunning ? null : onScanThis,
+              style: FilledButton.styleFrom(
+                minimumSize: const Size(0, 50),
+                textStyle: const TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w700,
+                ),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14),
                 ),
               ),
-              const SizedBox(width: 8),
-              Expanded(
-                flex: 2,
-                child: FilledButton.tonalIcon(
-                  onPressed: (chainRunning || homeBusyG || machBusyG) ? null : () => runAllScans(),
-                  icon: const Icon(Icons.playlist_play),
-                  label: const Text('فحص الكل'),
+              icon: const Icon(Icons.play_arrow_rounded, size: 26),
+              label: Text(thisLabel),
+            ),
+          ),
+          const SizedBox(width: 8),
+          SizedBox(
+            width: 84,
+            child: OutlinedButton(
+              onPressed: (chainRunning || homeBusyG || machBusyG)
+                  ? null
+                  : () => runAllScans(),
+              style: OutlinedButton.styleFrom(
+                minimumSize: const Size(0, 50),
+                padding: const EdgeInsets.symmetric(horizontal: 4),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14),
                 ),
               ),
-            ],
-          );
-        }
-        return _bottomBar(child, busy: busy, progress: progress);
-      },
-    );
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  const Icon(Icons.playlist_play, size: 22),
+                  FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: const Text(
+                      'فحص الكل',
+                      maxLines: 1,
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      );
+    }
+    return _bottomBar(child, busy: busy, progress: progress);
+  },
+);
 
 // قايمة ⋮ الموحّدة (المظهر، الخلفية، الصيانة، الإصدار)
-Widget _moreMenu(BuildContext context, {required bool busy, required VoidCallback onLog}) {
+Widget _moreMenu(BuildContext context, {required bool busy}) {
   final ar = AppSettings.of(context).isAr;
   return PopupMenuButton<String>(
     tooltip: tr('المزيد'),
@@ -508,10 +955,15 @@ Widget _moreMenu(BuildContext context, {required bool busy, required VoidCallbac
         askBatteryExempt(force: true);
       } else if (v == 'resetApps') {
         resetDefaultHandlers(context);
-      } else if (v == 'log') {
-        onLog();
-      } else if (v == 'settings') {
-        openSettingsFile(context);
+      } else if (v == 'resetSettings') {
+        resetAllSettings(context);
+      } else if (v == 'reconcile') {
+        Navigator.of(context)
+            .push(MaterialPageRoute(builder: (_) => const ReconcilePage()));
+      } else if (v == 'machinesMgr') {
+        Navigator.of(
+          context,
+        ).push(MaterialPageRoute(builder: (_) => const MachinesManagerPage()));
       } else if (v == 'autolog') {
         showAutoLog(context);
       } else if (v == 'wipe') {
@@ -520,77 +972,179 @@ Widget _moreMenu(BuildContext context, {required bool busy, required VoidCallbac
     },
     itemBuilder: (_) => [
       if (MediaQuery.sizeOf(context).width < 400)
-        PopupMenuItem(value: 'appearance', child: w.Text(ar ? 'المظهر واللغة' : 'Theme & language')),
+        PopupMenuItem(
+          value: 'appearance',
+          child: w.Text(ar ? 'المظهر واللغة' : 'Theme & language'),
+        ),
       PopupMenuItem(
-          value: 'battery', child: w.Text(ar ? 'السماح بالعمل في الخلفية' : 'Allow background running')),
+        value: 'battery',
+        child: w.Text(
+          ar ? 'السماح بالعمل في الخلفية' : 'Allow background running',
+        ),
+      ),
       PopupMenuItem(
-          value: 'resetApps', child: w.Text(ar ? 'إعادة اختيار تطبيقات الفتح' : 'Reset default apps')),
-      PopupMenuItem(value: 'log', child: w.Text(ar ? 'مشاركة اللوج' : 'Share log')),
-      PopupMenuItem(value: 'autolog', child: w.Text(ar ? 'سجل الفحص التلقائي' : 'Auto-scan log')),
-      PopupMenuItem(value: 'settings', child: w.Text(ar ? 'إدارة الماكينات' : 'Manage machines')),
+        value: 'resetApps',
+        child: w.Text(ar ? 'إعادة اختيار تطبيقات الفتح' : 'Reset default apps'),
+      ),
+      PopupMenuItem(
+        value: 'resetSettings',
+        enabled: !busy,
+        child: w.Text(
+          ar
+              ? '↩️ رجّع كل الإعدادات للافتراضي'
+              : '↩️ Reset all settings to default',
+        ),
+      ),
+      PopupMenuItem(
+        value: 'reconcile',
+        child: w.Text(
+          ar ? '📊 جدول المطابقة (3 في 1)' : '📊 3-in-1 Reconciliation',
+        ),
+      ),
+      PopupMenuItem(
+        value: 'machinesMgr',
+        enabled: !busy,
+        child: w.Text(ar ? '⚙️ إدارة الماكينات' : '⚙️ Manage machines'),
+      ),
+      PopupMenuItem(
+        value: 'autolog',
+        child: w.Text(ar ? 'سجل الفحص' : 'Scan log'),
+      ),
       const PopupMenuDivider(),
       PopupMenuItem(
-          value: 'wipe',
-          enabled: !busy,
-          child: w.Text(ar ? '🧹 مسح كل حاجة (كاش + مؤقت)' : '🧹 Wipe everything (cache + temp)')),
+        value: 'wipe',
+        enabled: !busy,
+        child: w.Text(
+          ar
+              ? '🧹 مسح كل حاجة (كاش + مؤقت)'
+              : '🧹 Wipe everything (cache + temp)',
+        ),
+      ),
       const PopupMenuItem(enabled: false, child: Text('الإصدار $kAppVersion')),
     ],
   );
 }
 
-// زرار دايرة (أيقونة + اسم) لصف الأزرار الموحّد
-Widget _quickBtnG(BuildContext context, IconData icon, String label, VoidCallback? onTap) {
+// بلاطة إجراء مدمجة (أيقونة + اسم). primary = إجراء أساسي بتمييز لوني؛ غير كده إجراء ثانوي هادي.
+Widget _quickBtnG(
+  BuildContext context,
+  IconData icon,
+  String label,
+  VoidCallback? onTap, {
+  bool primary = false,
+}) {
   final cs = Theme.of(context).colorScheme;
-  return InkWell(
-    borderRadius: BorderRadius.circular(30),
-    onTap: onTap,
+  final en = onTap != null;
+  final fg = !en
+      ? Theme.of(context).disabledColor
+      : (primary ? cs.primary : cs.onSurface);
+  return Expanded(
     child: Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          CircleAvatar(
-            radius: 24,
-            backgroundColor: onTap == null ? cs.surfaceContainerHighest : cs.primaryContainer,
-            child: Icon(icon, color: onTap == null ? Theme.of(context).disabledColor : cs.onPrimaryContainer),
+      padding: const EdgeInsets.symmetric(horizontal: 2),
+      child: Material(
+        color: !en
+            ? Colors.transparent
+            : (primary ? cs.primary.withAlpha(30) : cs.surfaceContainerHigh),
+        borderRadius: BorderRadius.circular(12),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          child: SizedBox(
+            height: 54,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 2),
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Icon(icon, size: 21, color: fg),
+                  const SizedBox(height: 3),
+                  FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(
+                      label,
+                      maxLines: 1,
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w500,
+                        color: fg,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
           ),
-          const SizedBox(height: 4),
-          Text(label, style: const TextStyle(fontSize: 12)),
-        ],
+        ),
       ),
     ),
   );
 }
 
-Widget _actionRow(List<Widget> kids) =>
-    Row(mainAxisAlignment: MainAxisAlignment.spaceAround, children: kids);
+// فاصل رأسي رفيع بين مجموعات الأزرار
+Widget _actionDivider() => Builder(
+  builder: (c) => Container(
+    width: 1,
+    height: 30,
+    margin: const EdgeInsets.symmetric(horizontal: 3),
+    color: Theme.of(c).colorScheme.outlineVariant,
+  ),
+);
+
+// لوح الأزرار الموحّد: كل البلاطات في كارت واحد هادي بدل أزرار كبيرة منفصلة
+Widget _actionRow(List<Widget> kids) => Builder(
+  builder: (c) {
+    final cs = Theme.of(c).colorScheme;
+    return Container(
+      padding: const EdgeInsets.all(4),
+      decoration: BoxDecoration(
+        color: cs.surfaceContainerLow,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: cs.outlineVariant),
+      ),
+      child: Row(children: kids),
+    );
+  },
+);
 
 // تلميح السحب + زرار "الباقي صح" (نفس المكان والشكل في التابين)
-Widget _reviewTools(BuildContext context,
-        {required String hint,
-        required int count,
-        required bool reviewOnly,
-        required bool busy,
-        required VoidCallback onRestOk}) =>
-    Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        if (hint.isNotEmpty)
-          Padding(
-            padding: const EdgeInsets.only(top: 4, bottom: 2),
-            child: w.Text(hint,
-                style: TextStyle(fontSize: 11, color: Theme.of(context).colorScheme.onSurfaceVariant)),
+Widget _reviewTools(
+  BuildContext context, {
+  required String hint,
+  required int count,
+  required bool reviewOnly,
+  required bool busy,
+  required VoidCallback onRestOk,
+}) => Column(
+  crossAxisAlignment: CrossAxisAlignment.start,
+  children: [
+    if (hint.isNotEmpty)
+      Padding(
+        padding: const EdgeInsets.only(top: 4, bottom: 2),
+        child: w.Text(
+          hint,
+          style: TextStyle(
+            fontSize: 11,
+            color: Theme.of(context).colorScheme.onSurfaceVariant,
           ),
-        if (reviewOnly && count > 0)
-          Padding(
-            padding: const EdgeInsets.only(top: 4),
-            child: _mini(Icons.done_all, 'الباقي صح ($count)', busy ? null : onRestOk),
-          ),
-      ],
-    );
+        ),
+      ),
+    if (reviewOnly && count > 0)
+      Padding(
+        padding: const EdgeInsets.only(top: 4),
+        child: _mini(
+          Icons.done_all,
+          'الباقي صح ($count)',
+          busy ? null : onRestOk,
+        ),
+      ),
+  ],
+);
 
 // رقم الإصدار: بييجي من GitHub Actions وقت البناء (APP_VERSION + رقم البناء)
-const String kAppVersion = String.fromEnvironment('APP_VERSION', defaultValue: 'تجريبي');
+const String kAppVersion = String.fromEnvironment(
+  'APP_VERSION',
+  defaultValue: 'تجريبي',
+);
 
 class PosApp extends StatelessWidget {
   const PosApp({super.key});
@@ -608,7 +1162,9 @@ class PosApp extends StatelessWidget {
         builder: (context, child) => _LangScope(
           notifier: appSettings,
           child: Directionality(
-            textDirection: appSettings.isAr ? TextDirection.rtl : TextDirection.ltr,
+            textDirection: appSettings.isAr
+                ? TextDirection.rtl
+                : TextDirection.ltr,
             child: child!,
           ),
         ),
@@ -618,13 +1174,11 @@ class PosApp extends StatelessWidget {
   }
 }
 
-Widget _badged(ValueNotifier<int> n, IconData icon) => ValueListenableBuilder<int>(
+Widget _badged(ValueNotifier<int> n, IconData icon) =>
+    ValueListenableBuilder<int>(
       valueListenable: n,
-      builder: (_, v, __) => Badge(
-        isLabelVisible: v > 0,
-        label: w.Text('$v'),
-        child: Icon(icon),
-      ),
+      builder: (_, v, __) =>
+          Badge(isLabelVisible: v > 0, label: w.Text('$v'), child: Icon(icon)),
     );
 
 class RootPage extends StatefulWidget {
@@ -662,8 +1216,14 @@ class _RootPageState extends State<RootPage> {
       final p = call.arguments;
       if (p is String && p.isNotEmpty) requestOpenG(p);
       try {
-        await _chan.invokeMethod('getInitialOpen'); // نمسح الطلب من ناحية أندرويد
+        await _chan.invokeMethod(
+          'getInitialOpen',
+        ); // نمسح الطلب من ناحية أندرويد
       } catch (_) {}
+    } else if (call.method == 'onDirChange') {
+      final tag = call.arguments;
+      if (tag == 'home') homeDirChangedG?.call();
+      if (tag == 'mach') machDirChangedG?.call();
     }
     return null;
   }
@@ -693,21 +1253,35 @@ class _RootPageState extends State<RootPage> {
   Widget build(BuildContext context) {
     AppSettings.of(context);
     return Scaffold(
-      body: IndexedStack(index: tab, children: const [HomePage(), MachinesPage()]),
-      bottomNavigationBar: NavigationBar(
-        height: 60,
-        selectedIndex: tab,
-        onDestinationSelected: (i) => setState(() => tab = i),
-        destinations: [
-          NavigationDestination(
-            icon: _badged(homeBadge, Icons.receipt_long),
-            label: tr('التقفيل'),
+      body: IndexedStack(
+        index: tab,
+        children: const [HomePage(), MachinesPage()],
+      ),
+      bottomNavigationBar: DecoratedBox(
+        decoration: BoxDecoration(
+          border: Border(
+            top: BorderSide(
+              color: Theme.of(context).colorScheme.outlineVariant,
+            ),
           ),
-          NavigationDestination(
-            icon: _badged(machBadge, Icons.folder_copy),
-            label: tr('إيصالات الدفع'),
-          ),
-        ],
+        ),
+        child: NavigationBar(
+          height: 66,
+          selectedIndex: tab,
+          onDestinationSelected: (i) => setState(() => tab = i),
+          destinations: [
+            NavigationDestination(
+              icon: _badged(homeBadge, Icons.receipt_long_outlined),
+              selectedIcon: _badged(homeBadge, Icons.receipt_long),
+              label: tr('التقفيل'),
+            ),
+            NavigationDestination(
+              icon: _badged(machBadge, Icons.folder_copy_outlined),
+              selectedIcon: _badged(machBadge, Icons.folder_copy),
+              label: tr('إيصالات الدفع'),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -724,7 +1298,9 @@ class AppSettings extends ChangeNotifier with WidgetsBindingObserver {
   SharedPreferences? _prefs;
 
   bool get isAr {
-    final code = langCode ?? WidgetsBinding.instance.platformDispatcher.locale.languageCode;
+    final code =
+        langCode ??
+        WidgetsBinding.instance.platformDispatcher.locale.languageCode;
     return code == 'ar';
   }
 
@@ -733,7 +1309,9 @@ class AppSettings extends ChangeNotifier with WidgetsBindingObserver {
       final p = await SharedPreferences.getInstance();
       _prefs = p;
       final t = p.getString('theme_mode');
-      themeMode = t == 'dark' ? ThemeMode.dark : (t == 'light' ? ThemeMode.light : ThemeMode.system);
+      themeMode = t == 'dark'
+          ? ThemeMode.dark
+          : (t == 'light' ? ThemeMode.light : ThemeMode.system);
       final l = p.getString('lang');
       langCode = (l == 'ar' || l == 'en') ? l : null;
       final sd = p.getInt('seed') ?? kDefaultSeed;
@@ -762,7 +1340,12 @@ class AppSettings extends ChangeNotifier with WidgetsBindingObserver {
   void setMode(ThemeMode m) {
     themeMode = m;
     try {
-      _prefs?.setString('theme_mode', m == ThemeMode.dark ? 'dark' : (m == ThemeMode.light ? 'light' : 'system'));
+      _prefs?.setString(
+        'theme_mode',
+        m == ThemeMode.dark
+            ? 'dark'
+            : (m == ThemeMode.light ? 'light' : 'system'),
+      );
     } catch (_) {}
     notifyListeners();
   }
@@ -771,22 +1354,6 @@ class AppSettings extends ChangeNotifier with WidgetsBindingObserver {
     seedIndex = i;
     try {
       _prefs?.setInt('seed', i);
-    } catch (_) {}
-    notifyListeners();
-  }
-
-  void toggleLang() {
-    langCode = isAr ? 'en' : 'ar';
-    try {
-      _prefs?.setString('lang', langCode!);
-    } catch (_) {}
-    notifyListeners();
-  }
-
-  void setDark(bool dark) {
-    themeMode = dark ? ThemeMode.dark : ThemeMode.light;
-    try {
-      _prefs?.setString('theme_mode', dark ? 'dark' : 'light');
     } catch (_) {}
     notifyListeners();
   }
@@ -803,16 +1370,44 @@ final AppSettings appSettings = AppSettings();
 // لون هوية التطبيق (A2R): أزرق ملكي. بيتضاف في آخر القايمة علشان اللي اختار لون قبل كده يفضل لونه.
 const Color kBrandSeed = Color(0xFF2B59C3);
 const int kDefaultSeed = 6; // مكان kBrandSeed في kSeeds
-const List<Color> kSeeds = [Colors.teal, Colors.blue, Colors.indigo, Colors.green, Colors.orange, Colors.purple, kBrandSeed];
-const List<String> kSeedNamesAr = ['تيل', 'أزرق', 'نيلي', 'أخضر', 'برتقالي', 'بنفسجي', 'A2R (الهوية)'];
-const List<String> kSeedNamesEn = ['Teal', 'Blue', 'Indigo', 'Green', 'Orange', 'Purple', 'A2R (brand)'];
+const List<Color> kSeeds = [
+  Colors.teal,
+  Colors.blue,
+  Colors.indigo,
+  Colors.green,
+  Colors.orange,
+  Colors.purple,
+  kBrandSeed,
+];
+const List<String> kSeedNamesAr = [
+  'تيل',
+  'أزرق',
+  'نيلي',
+  'أخضر',
+  'برتقالي',
+  'بنفسجي',
+  'A2R (الهوية)',
+];
+const List<String> kSeedNamesEn = [
+  'Teal',
+  'Blue',
+  'Indigo',
+  'Green',
+  'Orange',
+  'Purple',
+  'A2R (brand)',
+];
 
 // ───────── حالة مشتركة بين التابين ─────────
-// بيتغير لما تقفل شاشة إدارة الماكينات بعد تعديل: التابين يحدّثوا أرقام الماكينات والملفات
-final ValueNotifier<int> registryRev = ValueNotifier<int>(0);
-bool registryDirty = false;
-final ValueNotifier<Map<int, int>> closingTxn = ValueNotifier<Map<int, int>>(<int, int>{}); // رقم الماكينة -> عدد معاملات الباتش
-final ValueNotifier<int> wipeSignal = ValueNotifier<int>(0); // بيتغير لما "مسح كل حاجة" يخلص
+final ValueNotifier<Map<int, int>> closingTxn = ValueNotifier<Map<int, int>>(
+  <int, int>{},
+); // رقم الماكينة -> عدد معاملات الباتش
+final ValueNotifier<int> settingsResetSignal = ValueNotifier<int>(
+  0,
+); // بيتغير لما "رجّع كل الإعدادات للافتراضي" يخلص
+final ValueNotifier<int> wipeSignal = ValueNotifier<int>(
+  0,
+); // بيتغير لما "مسح كل حاجة" يخلص
 bool homeBusyG = false;
 bool machBusyG = false;
 bool quickBusyG = false; // الفحص التلقائي الخفيف شغال دلوقتي (الفحص اليدوي بيستنى لحد ما يخلص)
@@ -821,6 +1416,22 @@ Future<void> waitQuickIdle() async {
   while (quickBusyG) {
     await Future.delayed(const Duration(milliseconds: 400));
   }
+}
+
+// v97: الأذونات اللي الفحص التلقائي محتاجها (من غير ما نطلبها): بترجع أسامي الناقص
+Future<List<String>> autoPermMissing() async {
+  final out = <String>[];
+  try {
+    if (!(await Permission.manageExternalStorage.status).isGranted) {
+      out.add('إذن الوصول لكل الملفات');
+    }
+  } catch (_) {}
+  try {
+    if (!(await Permission.notification.status).isGranted) {
+      out.add('إذن الإشعارات');
+    }
+  } catch (_) {}
+  return out;
 }
 
 // قفل خدمة الخلفية بس لو مفيش فحص تلقائي شغال في أي تاب
@@ -859,18 +1470,29 @@ void quickMarkSeen(Iterable<String> keys) {
   for (final k in keys) {
     if (have.add(k)) cur.add(k);
   }
-  cfg['quickSeen'] = cur.length > _kQuickSeenMax ? cur.sublist(cur.length - _kQuickSeenMax) : cur;
+  cfg['quickSeen'] = cur.length > _kQuickSeenMax
+      ? cur.sublist(cur.length - _kQuickSeenMax)
+      : cur;
   _writeCfg(cfg);
 }
-
 
 // ───────── الفحص الشامل: الباتشات (التقفيل) ثم الملفات (إيصالات الدفع) ورا بعض ─────────
 bool chainRunning = false;
 bool chainAbort = false;
+
+// بيترمي من جوه حلقات الصفحات/الصور لما تضغط إيقاف، علشان الفحص يقف في ثواني مش بعد ما الملف الكبير يخلص
+class ScanStopped implements Exception {
+  const ScanStopped();
+}
+
 bool homeAutoG = false;
 bool machAutoG = false;
-final ValueNotifier<int> chainStep = ValueNotifier<int>(0); // 0 = واقف، 1 = الباتشات، 2 = الملفات
+final ValueNotifier<int> chainStep = ValueNotifier<int>(
+  0,
+); // 0 = واقف، 1 = الباتشات، 2 = الملفات
 final ValueNotifier<String> chainSummary = ValueNotifier<String>('');
+VoidCallback? homeDirChangedG;
+VoidCallback? machDirChangedG;
 Future<void> Function()? homeRunG;
 Future<void> Function()? machRunG;
 String Function()? homeSumG;
@@ -887,13 +1509,17 @@ Future<void> runAllScans() async {
   chainRunning = true;
   chainAbort = false;
   chainSummary.value = '';
+  await waitQuickIdle(); // لو الفحص الخفيف شغال نستناه يخلص
   final chainSw = Stopwatch()..start();
   try {
     await Permission.notification.request();
   } catch (_) {}
   await askBatteryExempt();
   try {
-    await _chan.invokeMethod('startKeepAlive', {'title': 'A2R POS', 'text': 'جاري الفحص الشامل (باتشات + ملفات)...'});
+    await _chan.invokeMethod('startKeepAlive', {
+      'title': kAppName,
+      'text': 'جاري الفحص الشامل (التقفيل + إيصالات الدفع)...',
+    });
   } catch (_) {}
   try {
     await _chan.invokeMethod('keepScreenOn', {'on': true});
@@ -914,7 +1540,10 @@ Future<void> runAllScans() async {
     chainStep.value = 0;
     try {
       if (homeAutoG || machAutoG) {
-        await _chan.invokeMethod('startKeepAlive', {'title': 'A2R POS', 'text': 'مراقبة الإيصالات الجديدة...'});
+        await _chan.invokeMethod('startKeepAlive', {
+          'title': kAppName,
+          'text': 'مراقبة الإيصالات الجديدة...',
+        });
       } else {
         await _chan.invokeMethod('stopKeepAlive');
       }
@@ -924,133 +1553,53 @@ Future<void> runAllScans() async {
     } catch (_) {}
     final hs = homeSumG?.call() ?? '';
     final ms = machSumG?.call() ?? '';
-    chainSummary.value = '${aborted ? 'اتوقف الفحص الشامل.' : 'اكتمل الفحص الشامل ✓'}\n'
-        '• الباتشات: $hs\n'
-        '• الملفات: $ms\n'
+    chainSummary.value =
+        '${aborted ? 'اتوقف الفحص الشامل.' : 'اكتمل الفحص الشامل ✓'}\n'
+        '• التقفيل: $hs\n'
+        '• إيصالات الدفع: $ms\n'
         '⏱ الوقت المستغرق: ${fmtElapsed(chainSw.elapsed)}';
-    if (WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
-      try {
-        await _chan.invokeMethod('notify', {
-          'title': tr('A2R POS - انتهى الفحص الشامل'),
-          'text': tr('$hs • $ms • ⏱ ${fmtElapsed(chainSw.elapsed)}')
-        });
-      } catch (_) {}
-    }
+    try {
+      await _chan.invokeMethod('notify', {
+        'title': tr('A2R POS - انتهى الفحص الشامل'),
+        'text': tr('$hs • $ms • ⏱ ${fmtElapsed(chainSw.elapsed)}'),
+      });
+    } catch (_) {}
   }
 }
 
 // ملخص الفحص الشامل (الأزرار نفسها بقت في الشريط السفلي)
 Widget _runAllCard() => ValueListenableBuilder<String>(
-      valueListenable: chainSummary,
-      builder: (c, sm, _) => sm.isEmpty
-          ? const SizedBox.shrink()
-          : Padding(padding: const EdgeInsets.only(bottom: 6), child: _statusBox(sm)),
-    );
+  valueListenable: chainSummary,
+  builder: (c, sm, _) => sm.isEmpty
+      ? const SizedBox.shrink()
+      : Padding(
+          padding: const EdgeInsets.only(bottom: 6),
+          child: _statusBox(sm),
+        ),
+);
 
-// ───────── مبلغ السيستم (صورة A2R Operations Console) + حفظ نتايج فحص التقفيل ─────────
-// صورة السيستم: فيها رقم الترمنل + "إجمالي مبالغ السيستم". مش باتش، فمتتعدّش، والمبلغ بيتربط بالباتشات بالترمنل.
-class SysTotal {
-  final String? tid; // رقم الترمنل المقروء
-  final double? amount; // إجمالي مبالغ السيستم
-  final String? date; // بنفس صيغة تاريخ الإيصالات (يوم.شهر)
-  final String printed; // وقت الطباعة (لو فيه أكتر من صورة لنفس الترمنل ناخد الأحدث)
-  final String file;
-  final int? txn; // إيصالات إلكترونية (ده الرقم اللي بنقارن بيه عدد إيصالات الدفع)
-  final int? txnAll; // إجمالي العمليات
-  const SysTotal(this.tid, this.amount, this.date, this.printed, this.file, {this.txn, this.txnAll});
-
-  Map<String, dynamic> toJson() =>
-      {'tid': tid, 'amt': amount, 'date': date, 'pr': printed, 'f': file, 'tx': txn, 'ta': txnAll};
-
-  static SysTotal fromJson(Map m) => SysTotal(
-        m['tid'] as String?,
-        (m['amt'] as num?)?.toDouble(),
-        m['date'] as String?,
-        (m['pr'] as String?) ?? '',
-        (m['f'] as String?) ?? '',
-        txn: (m['tx'] as num?)?.toInt(),
-        txnAll: (m['ta'] as num?)?.toInt(),
+// حساب مسافة التعديل (تبديل/حذف/إضافة) لمعالجة مؤشر الماوس فوق الرقم
+int _editDist(String a, String b) {
+  final n = a.length, m = b.length;
+  var prev = List<int>.generate(m + 1, (j) => j);
+  var cur = List<int>.filled(m + 1, 0);
+  for (var i = 1; i <= n; i++) {
+    cur[0] = i;
+    for (var j = 1; j <= m; j++) {
+      final cost = a[i - 1] == b[j - 1] ? 0 : 1;
+      cur[j] = math.min(
+        math.min(prev[j] + 1, cur[j - 1] + 1),
+        prev[j - 1] + cost,
       );
-}
-
-// أعداد صورة السيستم من مواقع الأسطر (الـ OCR لاتيني فبيقرا الأرقام بس، والعناوين العربي مش مقروءة).
-// الترتيب من فوق لتحت بعد سطر التاريخ وقبل سطر المبلغ: إجمالي العمليات، إيصالات إلكترونية، يدوية، ملغية.
-// بترجع [إجمالي العمليات، الإلكترونية] أو [null, null] لو مش متأكدين.
-List<int?> _sysCounts(RecognizedText rt) {
-  final lines = <TextLine>[for (final b in rt.blocks) ...b.lines];
-  final egpRe = RegExp(r'\d[.,]\d{2}\s*EG[PR]', caseSensitive: false);
-  double? egpTop;
-  for (final l in lines) {
-    if (egpRe.hasMatch(l.text)) {
-      final t = l.boundingBox.top;
-      if (egpTop == null || t < egpTop) egpTop = t;
     }
+    final tmp = prev;
+    prev = cur;
+    cur = tmp;
   }
-  if (egpTop == null) return [null, null];
-  final dateRe = RegExp(r'\d{1,2}\s?[.\-/]\s?\d{1,2}\s?[.\-/]\s?20\d{2}');
-  double? dateBottom;
-  for (final l in lines) {
-    if (dateRe.hasMatch(l.text) && l.boundingBox.top < egpTop) {
-      final b = l.boundingBox.bottom;
-      if (dateBottom == null || b < dateBottom) dateBottom = b;
-    }
-  }
-  final numRe = RegExp(r'^[^A-Za-z\d]{0,3}(\d{1,5})[^A-Za-z\d]{0,3}$');
-  final nums = <MapEntry<double, int>>[];
-  for (final l in lines) {
-    final m = numRe.firstMatch(l.text.trim());
-    if (m == null) continue;
-    if (l.boundingBox.bottom > egpTop + 4) continue;
-    if (dateBottom != null && l.boundingBox.top < dateBottom - 4) continue;
-    nums.add(MapEntry(l.boundingBox.top, int.parse(m.group(1)!)));
-  }
-  nums.sort((a, b) => a.key.compareTo(b.key));
-  if (nums.length < 2) return [null, null];
-  final total = nums[0].value, elec = nums[1].value;
-  if (elec > total) return [null, null];
-  return [total, elec];
+  return prev[m];
 }
 
-SysTotal? parseSysConsole(String text, String file, {RecognizedText? rt}) {
-  final up = text.toUpperCase();
-  final hasTitle = RegExp(r'OPERATIONS?\s*CONS|A2R\s*OPER').hasMatch(up);
-  final printedM = RegExp(
-          r'PRINTED\W{0,3}\s*(20\d{2})\s*[-/.]\s*(\d{1,2})\s*[-/.]\s*(\d{1,2})(?:\s+(\d{1,2}:\d{2}(?::\d{2})?))?',
-          caseSensitive: false)
-      .firstMatch(text);
-  final egpRe = RegExp(r'(?<![\d,.])(\d{1,3}(?:,\d{3})+|\d+)[.,](\d{2})\s*EG[PR]', caseSensitive: false);
-  double? amount;
-  for (final m in egpRe.allMatches(text)) {
-    final v = double.tryParse('${m.group(1)!.replaceAll(',', '')}.${m.group(2)!}');
-    if (v != null && (amount == null || v > amount)) amount = round2(v);
-  }
-  if (!hasTitle) {
-    // العنوان اتقرا غلط: نتأكد من علامات تانية (Printed + EGP + ترمنل معروف) ومن إنه مش إيصال بنك
-    if (printedM == null || amount == null) return null;
-    if (classifyReceipt(text) != 'other') return null;
-    if (findTerminalIn([text]) == null) return null;
-  }
-  String? tid = findTerminalIn([text]);
-  tid ??= RegExp(r'(?<!\d)(50\d{6})(?!\d)').firstMatch(text)?.group(1);
-  // إيصال السيستم لازم فيه رقم ترمنل (أي ترمنل). من غيره مش إيصال سيستم. رقم إصدار البرنامج (v60 / v51...) ملوش علاقة
-  if (tid == null) return null;
 
-  String? date;
-  final dm = RegExp(r'(?<!\d)(\d{1,2})\s?[.\-/]\s?(\d{1,2})\s?[.\-/]\s?(20\d{2})(?!\d)').firstMatch(text);
-  if (dm != null) {
-    date = '${int.parse(dm.group(1)!)}.${int.parse(dm.group(2)!)}';
-  } else if (printedM != null) {
-    date = '${int.parse(printedM.group(3)!)}.${int.parse(printedM.group(2)!)}';
-  }
-  var printed = '';
-  if (printedM != null) {
-    final t = printedM.group(4);
-    final tt = t == null ? '' : t.split(':').map((e) => e.padLeft(2, '0')).join(':');
-    printed = '${printedM.group(1)}-${printedM.group(2)!.padLeft(2, '0')}-${printedM.group(3)!.padLeft(2, '0')} $tt';
-  }
-  final cnt = rt == null ? <int?>[null, null] : _sysCounts(rt);
-  return SysTotal(tid, amount, date, printed, file, txnAll: cnt[0], txn: cnt[1]);
-}
 
 String _fmtMoney(double v) {
   final s = v.toStringAsFixed(2);
@@ -1067,7 +1616,7 @@ String _fmtMoney(double v) {
 
 // نتايج قراءة كل صورة (بتتحفظ في SharedPreferences: بتتمسح مع "مسح البيانات والكاش").
 // الفحص الجديد بيقرا بس الصور الجديدة، والباقي بيتاخد من هنا.
-const int _kScanVer = 1;
+const int _kScanVer = 2;
 const String _kScanCacheKey = 'closing_scan_cache_v1';
 Map<String, dynamic> _scanCache = <String, dynamic>{};
 bool _scanCacheLoaded = false;
@@ -1078,13 +1627,19 @@ Future<void> loadScanCache() async {
   try {
     final p = await SharedPreferences.getInstance();
     final raw = p.getString(_kScanCacheKey);
-    _scanCache = raw == null ? <String, dynamic>{} : Map<String, dynamic>.from(jsonDecode(raw) as Map);
+    _scanCache = raw == null
+        ? <String, dynamic>{}
+        : Map<String, dynamic>.from(jsonDecode(raw) as Map);
   } catch (_) {
     _scanCache = <String, dynamic>{};
   }
   // نشيل اللي أقدم من 21 يوم علشان الحجم ما يكبرش
-  final limit = DateTime.now().subtract(const Duration(days: 21)).millisecondsSinceEpoch;
-  _scanCache.removeWhere((k, v) => v is! Map || ((v['ts'] as num?) ?? 0) < limit);
+  final limit = DateTime.now()
+      .subtract(const Duration(days: 21))
+      .millisecondsSinceEpoch;
+  _scanCache.removeWhere(
+    (k, v) => v is! Map || ((v['ts'] as num?) ?? 0) < limit,
+  );
   _scanCacheLoaded = true;
 }
 
@@ -1114,29 +1669,36 @@ void _cachePut(String key, Map<String, dynamic> e) {
 }
 
 Map<String, dynamic> _receiptToCache(ReceiptItem it, int? rot) => {
-      'k': 'receipt',
-      'tid': it.tid,
-      'row': it.row,
-      'unit': it.unitName,
-      'amt': it.amount,
-      'date': it.date,
-      'ok': it.ok,
-      'how': it.how,
-      'bat': it.batches,
-      'alt': it.alt,
-      'rep': it.reprintSummary,
-      'nobc': it.missingBatchClosed,
-      'txn': it.txn,
-      'cands': it.cands,
-      'rot': rot,
-    };
+  'k': 'receipt',
+  'tid': it.tid,
+  'row': it.row,
+  'unit': it.unitName,
+  'amt': it.amount,
+  'date': it.date,
+  'ok': it.ok,
+  'how': it.how,
+  'bat': it.batches,
+  'alt': it.alt,
+  'rep': it.reprintSummary,
+  'nobc': it.missingBatchClosed,
+  'txn': it.txn,
+  'cands': it.cands,
+  'rot': rot,
+  if (it.multiNote != null) 'mn': it.multiNote,
+  'v101': true, // v101: اتقرت بعد إصلاح الإيصالات اللازقة في بعض
+};
+
+// v101: قراءة محفوظة قبل إصلاح الإيصالات اللازقة، ومبلغها مش مؤكد أو صورتها فيها كذا باتش
+// = تتقرا تاني مرة واحدة (أي صورة تانية بتتاخد من الكاش زي ما هي، فمفيش بطء)
+bool _cacheNeedsV101(Map c) =>
+    c['k'] == 'receipt' && c['v101'] != true && (c['ok'] != true || c['mn'] != null);
 
 ReceiptItem _receiptFromCache(Map<String, dynamic> c, String key, String path) {
   final tid = c['tid'] as String?;
   final item = ReceiptItem(
     path: path,
     tid: tid,
-    orderNum: tid != null ? terminals[tidAlias[tid] ?? tid]?.orderNum : null,
+    orderNum: tid != null ? terminals[tid]!.orderNum : null,
     row: c['row'] as int?,
     unitName: c['unit'] as String?,
     amount: ((c['amt'] as num?) ?? 0).toDouble(),
@@ -1144,170 +1706,28 @@ ReceiptItem _receiptFromCache(Map<String, dynamic> c, String key, String path) {
     key: key,
     ok: c['ok'] == true,
     how: (c['how'] as String?) ?? 'none',
-    batches: ((c['bat'] as List?) ?? const []).map((e) => (e as num).toDouble()).toList(),
+    batches: ((c['bat'] as List?) ?? const [])
+        .map((e) => (e as num).toDouble())
+        .toList(),
     alt: (c['alt'] as num?)?.toDouble(),
     reprintSummary: c['rep'] == true,
     missingBatchClosed: c['nobc'] == true,
   );
   item.txn = c['txn'] as int?;
-  item.cands = ((c['cands'] as List?) ?? const []).map((e) => (e as num).toDouble()).toList();
+  item.cands = ((c['cands'] as List?) ?? const [])
+      .map((e) => (e as num).toDouble())
+      .toList();
+  item.multiNote = c['mn'] as String?;
   return item;
 }
 
-// ───────── مقارنة الباتش بالسيستم (للماكينة): الفرق في العدد وفي المبلغ ─────────
-int? _numOfItem(ReceiptItem it) =>
-    it.tid != null ? (terminals[tidAlias[it.tid!] ?? it.tid!]?.orderNum ?? it.orderNum) : it.orderNum;
-
-class SysDiff {
-  final int num;
-  final double? batchAmt, sysAmt, amtDiff; // amtDiff = مجموع الباتشات - السيستم
-  final int? batchCnt, sysCnt, cntDiff; // cntDiff = عدد الباتش - عدد السيستم
-  const SysDiff(this.num, this.batchAmt, this.sysAmt, this.amtDiff, this.batchCnt, this.sysCnt, this.cntDiff);
-  bool get match => (amtDiff == null || amtDiff == 0) && (cntDiff == null || cntDiff == 0);
-}
-
-Map<int, SysDiff> sysDiffMap(List<ReceiptItem> items) {
-  final sum = <int, double>{};
-  final unknown = <int>{};
-  for (final it in items) {
-    if (!it.counts) continue;
-    final n = _numOfItem(it);
-    if (n == null) continue;
-    if (it.amount <= 0) {
-      unknown.add(n);
-      continue;
-    }
-    sum[n] = (sum[n] ?? 0) + it.amount;
-  }
-  final out = <int, SysDiff>{};
-  final nums = <int>{...sysAmtByNum.keys, ...sysTxnByNum.keys};
-  for (final n in nums) {
-    final sa = sysAmtByNum[n];
-    final sc = sysTxnByNum[n];
-    final ba = (unknown.contains(n) || !sum.containsKey(n)) ? null : round2(sum[n]!);
-    final bc = batchTxnByNum[n];
-    final ad = (ba != null && sa != null) ? round2(ba - sa) : null;
-    final cd = (bc != null && sc != null) ? bc - sc : null;
-    if (ad == null && cd == null) continue;
-    out[n] = SysDiff(n, ba, sa, ad, bc, sc, cd);
-  }
-  return out;
-}
-
-String _sysDiffText(SysDiff d) {
-  final parts = <String>[];
-  if (d.amtDiff != null && d.amtDiff != 0) {
-    parts.add('المبلغ: الباتشات ${d.amtDiff! > 0 ? 'أكتر' : 'أقل'} بـ ${d.amtDiff!.abs().toStringAsFixed(2)} ج.م');
-  }
-  if (d.cntDiff != null && d.cntDiff != 0) {
-    parts.add('العدد: الباتشات ${d.cntDiff! > 0 ? 'أكتر' : 'أقل'} بـ ${d.cntDiff!.abs()}');
-  }
-  return parts.join(' • ');
-}
-
-// شارة على كارت الباتش: مطابق للسيستم أو فيه فرق
-Widget _sysDiffBadge(BuildContext c, SysDiff? d) {
-  if (d == null) return const SizedBox.shrink();
-  final m = d.match ? Colors.green : Colors.amber;
-  return Padding(
-    padding: const EdgeInsets.only(top: 4),
-    child: Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-      decoration: BoxDecoration(
-        color: _tintBg(c, m),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: _tintBorder(c, m)),
-      ),
-      child: w.Text(
-        d.match ? tr('🖥️ مطابق للسيستم ✓') : '${tr('🖥️ فرق السيستم')}: ${tr(_sysDiffText(d))}',
-        style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold, color: _tintFg(c, m)),
-      ),
-    ),
-  );
-}
-
-// كارت ملف إيصالات الدفع: جدول صغير (العدد والإجمالي) للباتش والسيستم والملف
-Widget _cmpPanel(BuildContext c, MResult r) {
-  final n = r.orderNum;
-  if (n == null || r.excluded || r.pending) return const SizedBox.shrink();
-  final bc = batchTxnByNum[n], ba = batchAmtByNum[n];
-  final sc = sysTxnByNum[n], sa = sysAmtByNum[n];
-  if (bc == null && ba == null && sc == null && sa == null) return const SizedBox.shrink();
-  final fileAmt = r.amtRead > 0 ? r.amtSum : null;
-  final cs = Theme.of(c).colorScheme;
-  String money(double? v) => v == null ? '—' : v.toStringAsFixed(2);
-  String cnt(int? v) => v == null ? '—' : '$v';
-  TableRow row(String label, int? n1, double? a1, {bool bold = false}) {
-    final st = TextStyle(fontSize: 12, fontWeight: bold ? FontWeight.bold : FontWeight.normal);
-    return TableRow(children: [
-      Padding(padding: const EdgeInsets.symmetric(vertical: 1, horizontal: 4), child: w.Text(label, style: st)),
-      Padding(padding: const EdgeInsets.symmetric(vertical: 1, horizontal: 4), child: w.Text(cnt(n1), style: st)),
-      Padding(padding: const EdgeInsets.symmetric(vertical: 1, horizontal: 4), child: w.Text(money(a1), style: st)),
-    ]);
-  }
-
-  final hs = TextStyle(fontSize: 11, color: cs.onSurfaceVariant);
-  final head = TableRow(children: [
-    const SizedBox.shrink(),
-    Padding(padding: const EdgeInsets.symmetric(horizontal: 4), child: w.Text(_l(c, 'العدد', 'Count'), style: hs)),
-    Padding(padding: const EdgeInsets.symmetric(horizontal: 4), child: w.Text(_l(c, 'الإجمالي', 'Total'), style: hs)),
-  ]);
-  final foot = <String>[];
-  var bad = false;
-  if (bc != null && sc != null) {
-    final d = bc - sc;
-    foot.add(d == 0 ? _l(c, 'العدد مطابق ✓', 'Count matches ✓') : _l(c, 'فرق العدد ${d.abs()}', 'Count diff ${d.abs()}'));
-    if (d != 0) bad = true;
-  }
-  if (ba != null && sa != null) {
-    final d = round2(ba - sa);
-    foot.add(d == 0
-        ? _l(c, 'الإجمالي مطابق ✓', 'Total matches ✓')
-        : _l(c, 'فرق الإجمالي ${d.abs().toStringAsFixed(2)}', 'Total diff ${d.abs().toStringAsFixed(2)}'));
-    if (d != 0) bad = true;
-  }
-  final m = bad ? Colors.red : Colors.green;
-  return Padding(
-    padding: const EdgeInsets.only(top: 6),
-    child: Container(
-      padding: const EdgeInsets.all(6),
-      decoration: BoxDecoration(
-        color: _tintBg(c, Colors.blueGrey, soft: true),
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: _tintBorder(c, Colors.blueGrey)),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Table(
-            defaultColumnWidth: const IntrinsicColumnWidth(),
-            children: [
-              head,
-              row(_l(c, 'الباتش', 'Batch'), bc, ba),
-              row(_l(c, 'السيستم', 'System'), sc, sa),
-              row(_l(c, 'الملف', 'File'), r.count, fileAmt, bold: true),
-            ],
-          ),
-          if (foot.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.only(top: 3, left: 4, right: 4),
-              child: w.Text('${_l(c, 'الباتش ↔ السيستم', 'Batch ↔ System')}: ${foot.join(' • ')}',
-                  style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold, color: _tintFg(c, m))),
-            ),
-        ],
-      ),
-    ),
-  );
-}
-
-void _publishClosing(List<ReceiptItem> items, [List<SysTotal> sys = const <SysTotal>[]]) {
-  int? numOf(ReceiptItem it) =>
-      it.tid != null ? (terminals[tidAlias[it.tid!] ?? it.tid!]?.orderNum ?? it.orderNum) : it.orderNum;
+void _publishClosing(List<ReceiptItem> items) {
   final sums = <int, int>{};
   final bad = <int>{};
   for (final it in items) {
     if (!it.counts) continue;
-    final n = numOf(it);
+    final n =
+        it.orderNum ?? (it.tid != null ? terminals[it.tid]?.orderNum : null);
     if (n == null) continue;
     final t = it.txn;
     if (t == null) {
@@ -1324,7 +1744,8 @@ void _publishClosing(List<ReceiptItem> items, [List<SysTotal> sys = const <SysTo
   final badAmt = <int>{};
   for (final it in items) {
     if (!it.counts) continue;
-    final n = numOf(it);
+    final n =
+        it.orderNum ?? (it.tid != null ? terminals[it.tid]?.orderNum : null);
     if (n == null) continue;
     if (!it.ok || it.amount <= 0) {
       badAmt.add(n);
@@ -1336,34 +1757,6 @@ void _publishClosing(List<ReceiptItem> items, [List<SysTotal> sys = const <SysTo
     amts.remove(n);
   }
   batchAmtByNum = amts;
-  // عدد إيصالات صورة السيستم (إلكترونية) أدق من مجموع الباتشات: بيغلب لو موجود (أحدث صورة لكل ترمنل)
-  final latest = <String, SysTotal>{};
-  for (final sy in sys) {
-    if (sy.tid == null || sy.txn == null) continue;
-    final p = latest[sy.tid!];
-    if (p == null || sy.printed.compareTo(p.printed) > 0) latest[sy.tid!] = sy;
-  }
-  final sysMap = <int, int>{};
-  for (final e in latest.entries) {
-    final n = terminals[tidAlias[e.key] ?? e.key]?.orderNum;
-    if (n != null) {
-      sums[n] = e.value.txn!;
-      sysMap[n] = e.value.txn!;
-    }
-  }
-  sysTxnByNum = sysMap;
-  final sysAmt = <int, double>{};
-  final latestAmt = <String, SysTotal>{};
-  for (final sy in sys) {
-    if (sy.tid == null || sy.amount == null) continue;
-    final pv = latestAmt[sy.tid!];
-    if (pv == null || sy.printed.compareTo(pv.printed) > 0) latestAmt[sy.tid!] = sy;
-  }
-  for (final e in latestAmt.entries) {
-    final n = terminals[tidAlias[e.key] ?? e.key]?.orderNum;
-    if (n != null) sysAmt[n] = e.value.amount!;
-  }
-  sysAmtByNum = sysAmt;
   final cur = closingTxn.value;
   var same = cur.length == sums.length;
   if (same) {
@@ -1375,31 +1768,129 @@ void _publishClosing(List<ReceiptItem> items, [List<SysTotal> sys = const <SysTo
     }
   }
   if (same) return;
-  _dbg('LINK closing (ماكينة->معاملات): $sums | ماكينات متسجلة: ${terminals.length}');
   WidgetsBinding.instance.addPostFrameCallback((_) => closingTxn.value = sums);
 }
 
 // تأكيد قبل الإرسال لو فيه حاجات لسه مفتوحة
-Future<bool> confirmSend(BuildContext context, {int review = 0, int missing = 0, int pending = 0}) async {
+Future<bool> confirmSend(
+  BuildContext context, {
+  int review = 0,
+  int missing = 0,
+  int pending = 0,
+}) async {
   if (review == 0 && missing == 0 && pending == 0) return true;
   final ar = AppSettings.of(context).isAr;
   final lines = <String>[
     if (review > 0) (ar ? '• $review محتاج مراجعة' : '• $review need review'),
-    if (missing > 0) (ar ? '• $missing ماكينة ناقصة' : '• $missing missing machine(s)'),
-    if (pending > 0) (ar ? '• $pending لسه ما اتعدّش' : '• $pending not counted yet'),
+    if (missing > 0)
+      (ar ? '• $missing ماكينة ناقصة' : '• $missing missing machine(s)'),
+    if (pending > 0)
+      (ar ? '• $pending لسه ما اتعدّش' : '• $pending not counted yet'),
   ];
   final r = await showDialog<bool>(
     context: context,
     builder: (ctx) => AlertDialog(
       title: w.Text(ar ? 'لسه فيه حاجات مفتوحة' : 'Some things are still open'),
-      content: w.Text('${lines.join('\n')}\n\n${ar ? 'تبعت برضه؟' : 'Send anyway?'}'),
+      content: w.Text(
+        '${lines.join('\n')}\n\n${ar ? 'تبعت برضه؟' : 'Send anyway?'}',
+      ),
       actions: [
-        TextButton(onPressed: () => Navigator.pop(ctx, false), child: w.Text(ar ? 'رجوع' : 'Back')),
-        FilledButton(onPressed: () => Navigator.pop(ctx, true), child: w.Text(ar ? 'ابعت برضه' : 'Send anyway')),
+        TextButton(
+          onPressed: () => Navigator.pop(ctx, false),
+          child: w.Text(ar ? 'رجوع' : 'Back'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.pop(ctx, true),
+          child: w.Text(ar ? 'ابعت برضه' : 'Send anyway'),
+        ),
       ],
     ),
   );
   return r == true;
+}
+
+// رجّع كل الإعدادات للافتراضي: المظهر واللغة واللون، الفولدرات (المصدر والمخرجات)، الفترة، الفحص التلقائي،
+// طرق العد، التطبيقات الافتراضية. مش بيمس: الإيصالات والنتايج والتصحيحات والملفات.
+Future<void> resetAllSettings(BuildContext context) async {
+  final ar = AppSettings.of(context).isAr;
+  final m = ScaffoldMessenger.of(context);
+  if (homeBusyG || machBusyG) {
+    m.showSnackBar(
+      SnackBar(
+        content: w.Text(
+          ar
+              ? 'استنى لحد ما المعالجة تخلص أو وقّفها الأول.'
+              : 'Wait for processing to finish or stop it first.',
+        ),
+      ),
+    );
+    return;
+  }
+  final ok = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: w.Text(
+        ar ? 'رجّع كل الإعدادات للافتراضي؟' : 'Reset all settings to default?',
+      ),
+      content: w.Text(
+        ar
+            ? 'هيرجع للافتراضي:\n• المظهر واللغة واللون\n• فولدر المصدر وفولدر المخرجات\n• الفترة (اليوم)\n• الفحص التلقائي والصور المقلوبة\n• طرق العد\n• التطبيقات الافتراضية للفتح\n\nمش هيتمس: الإيصالات ونتايج الفحص والتصحيحات والملفات.'
+            : 'Will be reset:\n• Theme, language and color\n• Source and output folders\n• Period (today)\n• Auto-scan and flipped-image scan\n• Counting methods\n• Default apps for opening files\n\nNot touched: receipts, scan results, corrections and files.',
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(ctx, false),
+          child: w.Text(ar ? 'إلغاء' : 'Cancel'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.pop(ctx, true),
+          child: w.Text(ar ? 'رجّع للافتراضي' : 'Reset'),
+        ),
+      ],
+    ),
+  );
+  if (ok != true) return;
+  resetCountDefaults();
+  try {
+    final cfg = _readCfg();
+    for (final k in const [
+      'folder',
+      'out',
+      'pdfDir',
+      'mOut',
+      'autoScan',
+      'autoScanM',
+      'fastCount',
+      'dualCount',
+      'parallelCount',
+      'countEngine',
+      'countMethod',
+      'redFixCount',
+      'consensusGuard',
+      'par3Count',
+      'defFolder',
+      'defImage',
+      'defPdf',
+      'batteryAsked',
+    ]) {
+      cfg.remove(k);
+    }
+    _writeCfg(cfg);
+  } catch (_) {}
+  sharedDays.value = 0;
+  appSettings.setMode(ThemeMode.system);
+  appSettings.setLang(null);
+  appSettings.setSeed(kDefaultSeed);
+  settingsResetSignal.value++;
+  m.showSnackBar(
+    SnackBar(
+      content: w.Text(
+        appSettings.isAr
+            ? 'رجعت كل الإعدادات للافتراضي ✓'
+            : 'All settings reset to default ✓',
+      ),
+    ),
+  );
 }
 
 // مسح كل حاجة: ملفات الإخراج + الصور + نتايج الفحص + التصحيحات + اللوج + الكاش والملفات المؤقتة (الإعدادات واللغة والثيم بيفضلوا)
@@ -1407,21 +1898,36 @@ Future<void> wipeEverything(BuildContext context) async {
   final ar = AppSettings.of(context).isAr;
   final m = ScaffoldMessenger.of(context);
   if (homeBusyG || machBusyG) {
-    m.showSnackBar(SnackBar(
-        content: w.Text(ar ? 'استنى لحد ما المعالجة تخلص أو وقّفها الأول.' : 'Wait for processing to finish or stop it first.')));
+    m.showSnackBar(
+      SnackBar(
+        content: w.Text(
+          ar
+              ? 'استنى لحد ما المعالجة تخلص أو وقّفها الأول.'
+              : 'Wait for processing to finish or stop it first.',
+        ),
+      ),
+    );
     return;
   }
   final ok = await showDialog<bool>(
     context: context,
     builder: (ctx) => AlertDialog(
       title: w.Text(ar ? 'مسح كل حاجة؟' : 'Wipe everything?'),
-      content: w.Text(ar
-          ? 'هيتمسح نهائي:\n• ملفات الإخراج (الإكسيل والـ PDF)\n• الصور المرتبة والنسخ المتسمية لإيصالات الدفع\n• نتايج الفحص والتصحيحات المحفوظة\n• اللوج\n• الكاش والملفات المؤقتة\n\nمش هيتمس: ملفات واتساب الأصلية، والإعدادات (اللغة والثيم والفولدرات).'
-          : 'This will permanently delete:\n• Output files (Excel and PDF)\n• Sorted images and renamed payment receipt copies\n• Scan results and saved corrections\n• The log\n• Cache and temporary files\n\nNot touched: original WhatsApp files and settings (language, theme, folders).'),
+      content: w.Text(
+        ar
+            ? 'هيتمسح نهائي:\n• ملفات الإخراج (الإكسيل والـ PDF)\n• الصور المرتبة والنسخ المتسمية لإيصالات الدفع\n• نتايج الفحص والتصحيحات المحفوظة\n• اللوج\n• الكاش والملفات المؤقتة\n\nمش هيتمس: ملفات واتساب الأصلية، والإعدادات (اللغة والثيم والفولدرات).'
+            : 'This will permanently delete:\n• Output files (Excel and PDF)\n• Sorted images and renamed payment receipt copies\n• Scan results and saved corrections\n• The log\n• Cache and temporary files\n\nNot touched: original WhatsApp files and settings (language, theme, folders).',
+      ),
       actions: [
-        TextButton(onPressed: () => Navigator.pop(ctx, false), child: w.Text(ar ? 'إلغاء' : 'Cancel')),
+        TextButton(
+          onPressed: () => Navigator.pop(ctx, false),
+          child: w.Text(ar ? 'إلغاء' : 'Cancel'),
+        ),
         FilledButton(
-          style: FilledButton.styleFrom(backgroundColor: Colors.red),
+          style: FilledButton.styleFrom(
+            backgroundColor: Theme.of(ctx).colorScheme.error,
+            foregroundColor: Theme.of(ctx).colorScheme.onError,
+          ),
           onPressed: () => Navigator.pop(ctx, true),
           child: w.Text(ar ? 'امسح كل حاجة' : 'Wipe everything'),
         ),
@@ -1471,10 +1977,18 @@ Future<void> wipeEverything(BuildContext context) async {
     final l = n.toLowerCase();
     return n == 'review_report.txt' ||
         n == 'ocr_debug.txt' ||
-        _isOutputFileName(n);
+        ((l.endsWith('.xlsx') || l.endsWith('.pdf')) &&
+            _isOutName(n));
   }
 
-  final protectedDirs = <String>{root, baseDir, '$root/Download', '$root/Documents', '$root/DCIM', '$root/Pictures'};
+  final protectedDirs = <String>{
+    root,
+    baseDir,
+    '$root/Download',
+    '$root/Documents',
+    '$root/DCIM',
+    '$root/Pictures',
+  };
   for (final dir in {outputDir, defaultOutputDir}) {
     if (protectedDirs.contains(dir)) {
       wipeFlat(dir, appOut);
@@ -1486,6 +2000,7 @@ Future<void> wipeEverything(BuildContext context) async {
   }
   wipeTree(rawImagesDir);
   wipeTree('$baseDir/.scans');
+  wipeTree('$baseDir/.manual_scans');
   wipeTree(tmpDir);
   wipeTree(mTmpDir);
   wipeTree(defaultMDest);
@@ -1495,7 +2010,10 @@ Future<void> wipeEverything(BuildContext context) async {
     if (dest != defaultMDest) {
       for (final r in loadMState()) {
         final p = r.openPath;
-        if (r.newName != null && p != null && p != r.srcPath && p.startsWith(dest)) {
+        if (r.newName != null &&
+            p != null &&
+            p != r.srcPath &&
+            p.startsWith(dest)) {
           final f = File(p);
           if (f.existsSync()) delFile(f);
         }
@@ -1503,7 +2021,14 @@ Future<void> wipeEverything(BuildContext context) async {
       }
     }
   } catch (_) {}
-  for (final p in [fixPath, mStatePath, '$baseDir/id_debug.txt']) {
+  for (final p in [
+    fixPath,
+    cropStorePath,
+    mergeStorePath,
+    mStatePath,
+    closingStatePath,
+    '$baseDir/id_debug.txt',
+  ]) {
     final f = File(p);
     if (f.existsSync()) delFile(f);
   }
@@ -1526,40 +2051,70 @@ Future<void> wipeEverything(BuildContext context) async {
   imageCache.clearLiveImages();
   await clearScanCache();
   closingTxn.value = <int, int>{};
-  sysTxnByNum = <int, int>{};
   batchTxnByNum = <int, int>{};
   batchAmtByNum = <int, double>{};
-  sysAmtByNum = <int, double>{};
+  machCountByNum = <int, int>{};
   wipeSignal.value++;
   final mb = (bytes / 1048576).toStringAsFixed(1);
-  m.showSnackBar(SnackBar(
-      content: w.Text(ar ? 'تم المسح: $files ملف ($mb ميجا) 🧹' : 'Wiped: $files files ($mb MB) 🧹')));
+  m.showSnackBar(
+    SnackBar(
+      content: w.Text(
+        ar
+            ? 'تم المسح: $files ملف ($mb ميجا) 🧹'
+            : 'Wiped: $files files ($mb MB) 🧹',
+      ),
+    ),
+  );
 }
 
-final ValueNotifier<int> sharedDays = ValueNotifier<int>(0); // الفترة (اليوم/يومين/...) واحدة للتابين
-final ValueNotifier<int> homeBadge = ValueNotifier<int>(0); // عدد اللي محتاج مراجعة في التقفيل
-final ValueNotifier<int> machBadge = ValueNotifier<int>(0); // عدد اللي محتاج مراجعة في إيصالات الدفع
+final ValueNotifier<int> sharedDays = ValueNotifier<int>(
+  0,
+); // الفترة (اليوم/يومين/...) واحدة للتابين
+final ValueNotifier<int> homeBadge = ValueNotifier<int>(
+  0,
+); // عدد اللي محتاج مراجعة في التقفيل
+final ValueNotifier<int> machBadge = ValueNotifier<int>(
+  0,
+); // عدد اللي محتاج مراجعة في إيصالات الدفع
 
 void _syncBadge(ValueNotifier<int> n, int v) {
   if (n.value == v) return;
   WidgetsBinding.instance.addPostFrameCallback((_) => n.value = v);
 }
 
-Future<void> shareDebugLog(BuildContext context) async {
-  final m = ScaffoldMessenger.of(context);
-  final f = File('$baseDir/id_debug.txt');
-  if (!f.existsSync()) {
-    m.showSnackBar(const SnackBar(content: Text('مفيش لوج لسه. شغّل الفحص الأول.')));
-    return;
-  }
-  await Share.shareXFiles([XFile(f.path, mimeType: 'text/plain')], text: 'لوج التطبيق');
-}
-
 ThemeData _buildTheme(Brightness b) {
-  final cs = ColorScheme.fromSeed(seedColor: kSeeds[appSettings.seedIndex], brightness: b);
+  final base = ColorScheme.fromSeed(
+    seedColor: kSeeds[appSettings.seedIndex],
+    brightness: b,
+  );
+  // الدارك: خلفية زرقاء-فحمية هادية وطبقات أسطح واضحة (بدون تدرجات أو ظلال تقيلة)
+  final cs = b == Brightness.dark
+      ? base.copyWith(
+          primary: appSettings.seedIndex == kDefaultSeed
+              ? const Color(0xFF5B8CFF)
+              : null,
+          onPrimary: appSettings.seedIndex == kDefaultSeed
+              ? Colors.white
+              : null,
+          primaryContainer: appSettings.seedIndex == kDefaultSeed
+              ? const Color(0xFF1F3C80)
+              : null,
+          onPrimaryContainer: appSettings.seedIndex == kDefaultSeed
+              ? Colors.white
+              : null,
+          surface: const Color(0xFF0D1117),
+          surfaceContainerLow: const Color(0xFF141A22),
+          surfaceContainer: const Color(0xFF171E27),
+          surfaceContainerHigh: const Color(0xFF1D2530),
+          surfaceContainerHighest: const Color(0xFF252E3A),
+          outlineVariant: const Color(0xFF2A3441),
+          onSurfaceVariant: const Color(0xFF9AA7B8),
+        )
+      : base;
   return ThemeData(
     useMaterial3: true,
     colorScheme: cs,
+    scaffoldBackgroundColor: cs.surface,
     appBarTheme: AppBarTheme(
       backgroundColor: cs.surface,
       foregroundColor: cs.onSurface,
@@ -1576,18 +2131,92 @@ ThemeData _buildTheme(Brightness b) {
     ),
     navigationBarTheme: NavigationBarThemeData(
       backgroundColor: cs.surfaceContainer,
-      indicatorColor: cs.secondaryContainer,
+      surfaceTintColor: Colors.transparent,
+      elevation: 0,
+      indicatorColor: cs.primary.withAlpha(46),
+      indicatorShape: const StadiumBorder(),
       labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
+      iconTheme: WidgetStateProperty.resolveWith(
+        (st) => IconThemeData(
+          size: 24,
+          color: st.contains(WidgetState.selected)
+              ? cs.primary
+              : cs.onSurfaceVariant,
+        ),
+      ),
+      labelTextStyle: WidgetStateProperty.resolveWith(
+        (st) => TextStyle(
+          fontSize: 12,
+          fontWeight: st.contains(WidgetState.selected)
+              ? FontWeight.w700
+              : FontWeight.w500,
+          color: st.contains(WidgetState.selected)
+              ? cs.onSurface
+              : cs.onSurfaceVariant,
+        ),
+      ),
     ),
     inputDecorationTheme: InputDecorationTheme(
       border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+    ),
+    // أزرار بنفس الشكل والارتفاع في كل التطبيق
+    filledButtonTheme: FilledButtonThemeData(
+      style: FilledButton.styleFrom(
+        minimumSize: const Size(0, 44),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      ),
+    ),
+    outlinedButtonTheme: OutlinedButtonThemeData(
+      style: OutlinedButton.styleFrom(
+        minimumSize: const Size(0, 44),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+        side: BorderSide(color: cs.outline),
+      ),
+    ),
+    textButtonTheme: TextButtonThemeData(
+      style: TextButton.styleFrom(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      ),
+    ),
+    dialogTheme: DialogThemeData(
+      backgroundColor: cs.surfaceContainerHigh,
+      surfaceTintColor: Colors.transparent,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+    ),
+    bottomSheetTheme: BottomSheetThemeData(
+      backgroundColor: cs.surfaceContainerLow,
+      surfaceTintColor: Colors.transparent,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+    ),
+    snackBarTheme: SnackBarThemeData(
+      behavior: SnackBarBehavior.floating,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+    ),
+    popupMenuTheme: PopupMenuThemeData(
+      color: cs.surfaceContainerHigh,
+      surfaceTintColor: Colors.transparent,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+    ),
+    chipTheme: ChipThemeData(
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+      side: BorderSide(color: cs.outlineVariant),
+    ),
+    dividerTheme: DividerThemeData(
+      color: cs.outlineVariant,
+      space: 1,
+      thickness: 1,
     ),
   );
 }
 
 class _LangScope extends InheritedNotifier<AppSettings> {
-  const _LangScope({Key? key, required AppSettings notifier, required Widget child})
-      : super(key: key, notifier: notifier, child: child);
+  const _LangScope({
+    Key? key,
+    required AppSettings notifier,
+    required Widget child,
+  }) : super(key: key, notifier: notifier, child: child);
 }
 
 // ───────────────────── الترجمة (عربي ← إنجليزي) ─────────────────────
@@ -1628,12 +2257,14 @@ class Text extends StatelessWidget {
   }
 }
 
-const String _arL = '\u0621-\u063A\u0641-\u064A\u064B-\u0652\u0671-\u06D3\u0640';
+const String _arL =
+    '\u0621-\u063A\u0641-\u064A\u064B-\u0652\u0671-\u06D3\u0640';
 final RegExp _hasArabic = RegExp('[$_arL]');
 final Map<String, String> _trCache = {};
 late final List<RegExp> _ruleRes = [for (final r in _kEnRules) RegExp(r[0])];
 late final List<RegExp> _phraseRes = [
-  for (final p in _kEnPhrases) RegExp('(?<![$_arL])${RegExp.escape(p[0])}(?![$_arL])')
+  for (final p in _kEnPhrases)
+    RegExp('(?<![$_arL])${RegExp.escape(p[0])}(?![$_arL])'),
 ];
 
 // الوقت المستغرق في الفحص: "3 دقيقة و 25 ثانية" أو "40 ثانية"
@@ -1644,7 +2275,10 @@ String fmtElapsed(Duration d) {
 }
 
 bool _isFinalScanStatus(String s) =>
-    s.startsWith('اكتمل العد') || s.startsWith('تمت التسمية') || s.startsWith('اتوقف') || s.startsWith('تم فحص');
+    s.startsWith('اكتمل العد') ||
+    s.startsWith('تمت التسمية') ||
+    s.startsWith('اتوقف') ||
+    s.startsWith('تم فحص');
 
 String tr(String s) {
   if (s.isEmpty || appSettings.isAr || !_hasArabic.hasMatch(s)) return s;
@@ -1685,7 +2319,8 @@ const Map<String, String> _kEnExact = {
   'يدوي': 'Manual',
   'العد المزدوج (طريقتين للعد ومقارنتهم)': 'Dual count (two methods, compared)',
   'عد متوازي (الأسرع)': 'Parallel count (fastest)',
-  'تدقيق مزدوج (قراءة تانية لآخر صفحة - أدق وأبطأ شوية)': 'Double check (re-read the last page - more accurate, a bit slower)',
+  'تدقيق مزدوج (قراءة تانية لآخر صفحة - أدق وأبطأ شوية)':
+      'Double check (re-read the last page - more accurate, a bit slower)',
   'اليوم': 'Today',
   'الكل': 'All',
   'تمام': 'OK',
@@ -1707,12 +2342,19 @@ const Map<String, String> _kEnExact = {
   'واتساب': 'WhatsApp',
   'إكسيل': 'Excel',
   'تدوير': 'Rotate',
+  'قص': 'Crop',
+  'قص ✓': 'Crop ✓',
+  'إضافة باتش': 'Add batch',
+  'ضم باتش من صورة تانية': 'Merge batch from another image',
+  'قص الباتش': 'Crop batch',
+  'تطبيق على الـ PDF': 'Apply to PDF',
+  'تلقائي': 'Auto',
+  'مسح القص اليدوي': 'Clear manual crop',
   'السابق': 'Previous',
   'التالي': 'Next',
   'إيقاف': 'Stop',
   'مراجعة': 'Review',
   'ماكينة': 'Machine',
-  'نتيجة': 'Result'
 };
 
 const List<List<String>> _kEnRules = [
@@ -1722,76 +2364,237 @@ const List<List<String>> _kEnRules = [
   [r'مراجعة (\d+) / (\d+)', 'Review {1} / {2}'],
   [r'فاضل (\d+) لسه', '{1} remaining'],
   [r'(\d+) دقيقة و (\d+) ثانية', '{1} min {2} sec'],
-  [r'(\d+) ثانية', '{1} sec']
+  [r'(\d+) ثانية', '{1} sec'],
 ];
 
 // مرتبة من الأطول للأقصر علشان العبارات الطويلة تتبدّل الأول
 const List<List<String>> _kEnPhrases = [
+  ['بدأ فحص التقفيل', 'Closing scan started'],
+  ['بدأ فحص إيصالات الدفع', 'Payment receipts scan started'],
+  ['انتهى فحص التقفيل', 'Closing scan finished'],
+  ['انتهى فحص إيصالات الدفع', 'Payment receipts scan finished'],
+  ['اتوقف فحص التقفيل', 'Closing scan stopped'],
+  ['اتوقف فحص إيصالات الدفع', 'Payment receipts scan stopped'],
+  ['فحص التقفيل وقف بخطأ', 'Closing scan failed with an error'],
+  ['ضمن الفحص الشامل', 'part of the full scan'],
+  ['صور محددة يدوياً', 'manually selected images'],
+  ['ملفات محددة يدوياً', 'manually selected files'],
+
   ['متوازي (تجريبي)', 'parallel (experimental)'],
   ['متوازي', 'parallel'],
   ['الوقت المستغرق:', 'Time taken:'],
-  ['Terminal ID مش واضح، الوحدة اتحددت من Merchant ID/الاسم جوه الـ PDF، راجع', 'Terminal ID unclear; unit determined from Merchant ID/name inside the PDF, review'],
-  ['الملف ده مش واضح إنه إيصال ماكينة (قراءة ضعيفة للـ Terminal ID)، راجعه', 'This file does not look like a machine receipt (weak Terminal ID reading), review it'],
-  ['الوحدة اتحددت بالاسم/الميرشانت فقط - اتأكد من الماكينة واضغط حفظ', 'Unit was determined by name/merchant only - verify the machine and tap Save'],
-  ['اضغط "بدء المعالجة الشاملة" لسحب الصور وتوليد الإكسيل والـ PDF.', 'Tap "Run full processing" to collect the images and generate the Excel and PDF.'],
-  ['التطبيق اتجاهل الصورة دي لأن شكلها إيصال دفع أو مستند مش باتش', 'The app ignored this image because it looks like a payment receipt or a document, not a batch'],
-  ['اضغط "فحص وإعادة تسمية" لفحص إيصالات الدفع من مستندات واتساب.', 'Tap "Scan & rename" to scan payment receipts from WhatsApp documents.'],
-  ['مفيش صور (في الفترة المحددة) ولا ملفات PDF في المجلد المختار', 'No images (in the selected period) and no PDF files in the selected folder'],
-  ['العد وقف أكتر من مرة (التطبيق اتقفل). من ⋮ اختار إعادة العد', 'Counting stopped more than once (the app closed). From ⋮ choose Recount'],
-  ['مش محسوب في الإجمالي لحد ما تقرر. زوّم على الباتش وقارن', 'Not counted in the total until you decide. Zoom in on the batch and compare'],
-  ['اتعمل لها PDF منفصل لكل يوم، ومش داخلة في إجماليات يوم', 'a separate PDF was created for each day, and they are not included in the totals of day'],
-  ['زوّم وشوف: لو باتش حقيقي ادخله وكمّل المبلغ والماكينة', 'Zoom in and check: if it is a real batch, enter it and fill in the amount and machine'],
-  ['الـ PDF اتعرّف على نفس ماكينة ملف تاني، اتسمّى ماكينة', 'The PDF was identified as the same machine as another file, named machine'],
-  ['وهتتمسح نتيجة الفحص. (ملفات واتساب الأصلية مش هتتمس)', 'The scan result will also be deleted. (Original WhatsApp files will not be touched)'],
-  ['ظهرت في صورة تانية بمبلغ مختلف - اتحسبت كباتش إضافي', 'appeared in another image with a different amount - counted as an extra batch'],
-  ['فيه إيصال إقفال/ملخص/إعادة طباعة (اتجاهل ومش معدود)', 'Contains a closing/summary/reprint receipt (ignored, not counted)'],
-  ['فولدر الإخراج ده عام، فهيتمسح بس ملفات التطبيق منه', 'this output folder is shared, so only the app files will be deleted from it'],
-  ['عدد إيصالات الدفع: لسه ما اتعدّش (اضغط بدء العد)', 'Payment receipts count: not counted yet (tap Start counting)'],
-  ['مش لاقي فولدر مستندات واتساب. اختار فولدر بإيدك', 'Could not find the WhatsApp documents folder. Pick a folder manually'],
-  ['اتجاهلته: شكله إيصال دفع/مستند مش باتش - راجعه', 'Ignored: looks like a payment receipt/document, not a batch - review it'],
-  ['ملف لسه ما اتعدّش، اضغط "فحص" وهيكمّل من مكانه', 'file(s) not counted yet, tap "Scan" and it will continue where it left off'],
-  ['يجب منح إذن الوصول إلى جميع الملفات للمتابعة', 'You must grant all-files access to continue'],
-  ['لا توجد صور في مجلد الواتساب بالفترة المحددة', 'No images in the WhatsApp folder for the selected period'],
-  ['تعذر العثور على مجلد صور الواتساب تلقائياً', 'Could not find the WhatsApp images folder automatically'],
-  ['مش قادر أقرا المبلغ أو الوحدة - اضغط تعديل', 'Cannot read the amount or the unit - tap Edit'],
-  ['ممكن إيصالات ناقصة أو مش اتقرت، راجع الملف', 'possibly missing receipts or unread ones, check the file'],
-  ['ملف لسه ما اتعدّش. اضغط "بدء العد" لما تحب', 'file(s) not counted yet. Tap "Start counting" when you want'],
-  ['الماكينة/الوحدة اتحددت تلقائياً - اتأكد', 'Machine/unit was determined automatically - verify'],
-  ['مشكوك إنه مكرر - مش محسوب لحد ما تراجعه', 'Possible duplicate - not counted until reviewed'],
-  ['صورة، ولم يتم العثور على إيصالات مطابقة', 'image(s), and no matching receipts were found'],
-  ['صفحة فشلت قراءتها، العدد ممكن يكون ناقص', 'page(s) failed to read, the count may be incomplete'],
-  ['كل الملفات في الفترة دي اتفحصت قبل كده', 'All files in this period were already scanned'],
-  ['جاري توليد الملفات وتحديث الشيتات...', 'Generating files and updating sheets...'],
-  ['لازم تسمح بالوصول لكل الملفات الأول', 'You need to allow access to all files first'],
-  ['الملف مش موجود. شغّل المعالجة الأول', 'File not found. Run the processing first'],
-  ['مراجعة التكرار وترقيم الماكينات...', 'Checking duplicates and numbering machines...'],
-  ['الوحدة اتحددت بالاسم/الميرشانت فقط', 'Unit was determined by name/merchant only'],
-  ['اسحب أي ملف لتعليمه: صح ✓ أو غلط ✗', 'Swipe any file to mark it: correct ✓ or wrong ✗'],
-  ['مقدرتش أفتح الفولدر. المسار اتنسخ', 'Could not open the folder. Path copied'],
-  ['تقرير الإيصالات (الرسمي)', 'Receipts report (official)'],
-  ['لم يتم إنشاء ملفات بعد لمشاركتها', 'No files have been created yet to share'],
-  ['ولا مضاف للتطبيق)، فمتعملش إكسيل', 'nor added to the app), so no Excel was created'],
-  ['مفيش صور. بدوّر على ملف PDF اسمه', 'No images. Looking for a PDF file named'],
-  ['مش قادر أعرف الماكينة من الـ PDF', 'Cannot identify the machine from the PDF'],
-  ['ملفات المراجعة غير متاحة حالياً', 'Review files are not available right now'],
-  ['مشكوك إنه مكرر (نفس مبلغ ماكينة', 'Possible duplicate (same amount as machine'],
+  [
+    'Terminal ID مش واضح، الوحدة اتحددت من Merchant ID/الاسم جوه الـ PDF، راجع',
+    'Terminal ID unclear; unit determined from Merchant ID/name inside the PDF, review',
+  ],
+  [
+    'الملف ده مش واضح إنه إيصال ماكينة (قراءة ضعيفة للـ Terminal ID)، راجعه',
+    'This file does not look like a machine receipt (weak Terminal ID reading), review it',
+  ],
+  [
+    'الوحدة اتحددت بالاسم/الميرشانت فقط - اتأكد من الماكينة واضغط حفظ',
+    'Unit was determined by name/merchant only - verify the machine and tap Save',
+  ],
+  [
+    'اضغط "فحص التقفيل" لسحب الصور وتوليد الإكسيل والـ PDF.',
+    'Tap "Scan closing" to collect the images and generate the Excel and PDF.',
+  ],
+  [
+    'التطبيق اتجاهل الصورة دي لأن شكلها إيصال دفع أو مستند مش باتش',
+    'The app ignored this image because it looks like a payment receipt or a document, not a batch',
+  ],
+  [
+    'اضغط "فحص إيصالات الدفع" لفحص إيصالات الدفع من مستندات واتساب.',
+    'Tap "Scan payment receipts" to scan payment receipts from WhatsApp documents.',
+  ],
+  [
+    'مفيش صور (في الفترة المحددة) ولا ملفات PDF في المجلد المختار',
+    'No images (in the selected period) and no PDF files in the selected folder',
+  ],
+  [
+    'العد وقف أكتر من مرة (التطبيق اتقفل). من ⋮ اختار إعادة العد',
+    'Counting stopped more than once (the app closed). From ⋮ choose Recount',
+  ],
+  [
+    'مش محسوب في الإجمالي لحد ما تقرر. زوّم على الباتش وقارن',
+    'Not counted in the total until you decide. Zoom in on the batch and compare',
+  ],
+  [
+    'اتعمل لها PDF منفصل لكل يوم، ومش داخلة في إجماليات يوم',
+    'a separate PDF was created for each day, and they are not included in the totals of day',
+  ],
+  [
+    'زوّم وشوف: لو باتش حقيقي ادخله وكمّل المبلغ والماكينة',
+    'Zoom in and check: if it is a real batch, enter it and fill in the amount and machine',
+  ],
+  [
+    'الـ PDF اتعرّف على نفس ماكينة ملف تاني، اتسمّى ماكينة',
+    'The PDF was identified as the same machine as another file, named machine',
+  ],
+  [
+    'وهتتمسح نتيجة الفحص. (ملفات واتساب الأصلية مش هتتمس)',
+    'The scan result will also be deleted. (Original WhatsApp files will not be touched)',
+  ],
+  [
+    'ظهرت في صورة تانية بمبلغ مختلف - اتحسبت كباتش إضافي',
+    'appeared in another image with a different amount - counted as an extra batch',
+  ],
+  [
+    'فيه إيصال إقفال/ملخص/إعادة طباعة (اتجاهل ومش معدود)',
+    'Contains a closing/summary/reprint receipt (ignored, not counted)',
+  ],
+  [
+    'فولدر الإخراج ده عام، فهيتمسح بس ملفات التطبيق منه',
+    'this output folder is shared, so only the app files will be deleted from it',
+  ],
+  [
+    'عدد إيصالات الدفع: لسه ما اتعدّش (اضغط فحص إيصالات الدفع)',
+    'Payment receipts count: not counted yet (tap Scan payment receipts)',
+  ],
+  [
+    'مش لاقي فولدر مستندات واتساب. اختار فولدر بإيدك',
+    'Could not find the WhatsApp documents folder. Pick a folder manually',
+  ],
+  [
+    'اتجاهلته: شكله إيصال دفع/مستند مش باتش - راجعه',
+    'Ignored: looks like a payment receipt/document, not a batch - review it',
+  ],
+  [
+    'ملف لسه ما اتعدّش، اضغط "فحص إيصالات الدفع" وهيكمّل من مكانه',
+    'file(s) not counted yet, tap "Scan" and it will continue where it left off',
+  ],
+  [
+    'يجب منح إذن الوصول إلى جميع الملفات للمتابعة',
+    'You must grant all-files access to continue',
+  ],
+  [
+    'لا توجد صور في مجلد الواتساب بالفترة المحددة',
+    'No images in the WhatsApp folder for the selected period',
+  ],
+  [
+    'تعذر العثور على مجلد صور الواتساب تلقائياً',
+    'Could not find the WhatsApp images folder automatically',
+  ],
+  [
+    'مش قادر أقرا المبلغ أو الوحدة - اضغط تعديل',
+    'Cannot read the amount or the unit - tap Edit',
+  ],
+  [
+    'ممكن إيصالات ناقصة أو مش اتقرت، راجع الملف',
+    'possibly missing receipts or unread ones, check the file',
+  ],
+  [
+    'ملف لسه ما اتعدّش. اضغط "فحص إيصالات الدفع" لما تحب',
+    'file(s) not counted yet. Tap "Scan payment receipts" when you want',
+  ],
+  [
+    'الماكينة/الوحدة اتحددت تلقائياً - اتأكد',
+    'Machine/unit was determined automatically - verify',
+  ],
+  [
+    'مشكوك إنه مكرر - مش محسوب لحد ما تراجعه',
+    'Possible duplicate - not counted until reviewed',
+  ],
+  [
+    'صورة، ولم يتم العثور على إيصالات مطابقة',
+    'image(s), and no matching receipts were found',
+  ],
+  [
+    'صفحة فشلت قراءتها، العدد ممكن يكون ناقص',
+    'page(s) failed to read, the count may be incomplete',
+  ],
+  [
+    'كل الملفات في الفترة دي اتفحصت قبل كده',
+    'All files in this period were already scanned',
+  ],
+  [
+    'جاري توليد الملفات وتحديث الشيتات...',
+    'Generating files and updating sheets...',
+  ],
+  [
+    'لازم تسمح بالوصول لكل الملفات الأول',
+    'You need to allow access to all files first',
+  ],
+  [
+    'الملف مش موجود. شغّل المعالجة الأول',
+    'File not found. Run the processing first',
+  ],
+  [
+    'مراجعة التكرار وترقيم الماكينات...',
+    'Checking duplicates and numbering machines...',
+  ],
+  [
+    'الوحدة اتحددت بالاسم/الميرشانت فقط',
+    'Unit was determined by name/merchant only',
+  ],
+  [
+    'اسحب أي ملف لتعليمه: صح ✓ أو غلط ✗',
+    'Swipe any file to mark it: correct ✓ or wrong ✗',
+  ],
+  [
+    'مقدرتش أفتح الفولدر. المسار اتنسخ',
+    'Could not open the folder. Path copied',
+  ],
+  [
+    'تقرير الإيصالات (الرسمي)',
+    'Receipts report (official)',
+  ],
+  [
+    'لم يتم إنشاء ملفات بعد لمشاركتها',
+    'No files have been created yet to share',
+  ],
+  [
+    'ولا مضاف للتطبيق)، فمتعملش إكسيل',
+    'nor added to the app), so no Excel was created',
+  ],
+  [
+    'مفيش صور. بدوّر على ملف PDF اسمه',
+    'No images. Looking for a PDF file named',
+  ],
+  [
+    'مش قادر أعرف الماكينة من الـ PDF',
+    'Cannot identify the machine from the PDF',
+  ],
+  [
+    'ملفات المراجعة غير متاحة حالياً',
+    'Review files are not available right now',
+  ],
+  [
+    'مشكوك إنه مكرر (نفس مبلغ ماكينة',
+    'Possible duplicate (same amount as machine',
+  ],
   ['مش قادر أعرف التاريخ من الـ PDF', 'Cannot identify the date from the PDF'],
   ['استبعدته قبل كده - تقدر ترجّعه', 'excluded earlier - you can restore it'],
   ['المرشح التاني من قراءة الـ PDF', 'second candidate from reading the PDF'],
   ['مفيش لوج لسه. شغّل الفحص الأول', 'No log yet. Run the scan first'],
   ['جاري البحث عن مجلدات الصور...', 'Searching for image folders...'],
   ['إعادة تسمية الصور وترتيبها...', 'Renaming and sorting images...'],
-  ['اضغط "بدء العد" لعدّ إيصالاته', 'Tap "Start counting" to count its receipts'],
+  [
+    'اضغط "فحص إيصالات الدفع" لعدّ إيصالاته',
+    'Tap "Scan payment receipts" to count its receipts',
+  ],
   ['صفحات الطريقتين اختلفوا فيها:', 'Pages where the two methods differ:'],
-  ['اتعلّم للعد. اضغط "بدء العد".', 'Marked for counting. Tap "Start counting".'],
+  [
+    'اتعلّم للعد. اضغط "فحص إيصالات الدفع".',
+    'Marked for counting. Tap "Scan payment receipts".',
+  ],
   ['مشكوك إنه مكرر: نفس الماكينة', 'Possible duplicate: same machine'],
-  ['اضغط "بدء العد" لعدّ إيصالات', 'Tap "Start counting" to count receipts of'],
+  [
+    'اضغط "فحص إيصالات الدفع" لعدّ إيصالات',
+    'Tap "Scan payment receipts" to count receipts of',
+  ],
   ['صفحات ما لقيتش فيها إيصالات:', 'Pages with no receipts found:'],
   ['العد: سريع ← الدقيق (القديم)', 'Counting: fast, then precise (old)'],
   ['عدد إيصالات الدفع: بيتعدّ...', 'Payment receipts count: counting...'],
   ['تم توليد ملف الـ PDF المجمع', 'Combined PDF file generated'],
-  ['رقم الماكينة اتحدد تلقائياً', 'Machine number was determined automatically'],
-  ['مش مكرر - احتسبه باتش إضافي', 'Not a duplicate - count it as an extra batch'],
+  [
+    'رقم الماكينة اتحدد تلقائياً',
+    'Machine number was determined automatically',
+  ],
+  [
+    'مش مكرر - احتسبه باتش إضافي',
+    'Not a duplicate - count it as an extra batch',
+  ],
   ['إيصال (رقمه مش واضح) بتاريخ', 'Receipt (number unclear) dated'],
   ['مفيش ملفات مسمّاة لمشاركتها', 'No named files to share'],
   ['مفيش ملفات PDF في الفترة دي', 'No PDF files in this period'],
@@ -1814,6 +2617,7 @@ const List<List<String>> _kEnPhrases = [
   ['إجمالي بعيد عن المعتاد', 'Total far from usual'],
   ['القراءة التانية للمبلغ', 'The second amount reading'],
   ['صورة من الصور المرتبة', 'image(s) from the sorted images'],
+  ['اختر الماكينة (1..25)', 'Select machine (1..25)'],
   ['جاري فحص الإيصالات...', 'Scanning receipts...'],
   ['ولا يوجد ملف PDF باسم', 'and there is no PDF file named'],
   ['لو المبلغ صح اضغط حفظ', 'if the amount is correct, tap Save'],
@@ -1910,18 +2714,36 @@ const List<List<String>> _kEnPhrases = [
   ['حفظ والتالي', 'Save & next'],
   ['اتوقف. فاضل', 'Stopped. Remaining'],
   ['اكتمل العد:', 'Counting complete:'],
-  ['فحص الباتشات والملفات مرة واحدة', 'Scan patches & files in one go'],
-  ['جاري فحص الباتشات', 'Scanning patches'],
-  ['جاري فحص الملفات', 'Scanning files'],
+  [
+    'فحص التقفيل وإيصالات الدفع مرة واحدة',
+    'Scan closing & payment receipts in one go',
+  ],
+  ['جاري فحص التقفيل', 'Scanning closing'],
+  ['جاري فحص إيصالات الدفع', 'Scanning payment receipts'],
   ['اكتمل الفحص الشامل', 'Full scan complete'],
   ['اتوقف الفحص الشامل', 'Full scan stopped'],
-  ['فحص تلقائي (بيراقب الملفات الجديدة ويفحصها لوحده)', 'Auto scan (watches new files and scans them by itself)'],
+  ['سجل الفحص', 'Scan log'],
+  ['مشاركة السجل', 'Share log'],
+  ['مشاكل بس', 'Problems only'],
+  ['جاري الإيقاف...', 'Stopping...'],
+  ['مفيش سجلات لسه.', 'No log entries yet.'],
+  ['مسح السجل؟', 'Clear the log?'],
+  ['فحص شامل', 'Full scan'],
+  ['يدوي', 'Manual'],
+  ['تلقائي', 'Auto'],
+  [
+    'فحص تلقائي خفيف (يعدّ الملف الجديد لوحده ويبعتلك إشعار بالنتيجة)',
+    'Light auto scan (counts each new file by itself and notifies you of the result)',
+  ],
+  [
+    'فحص تلقائي خفيف (يفحص الإيصال الجديد لوحده ويبعتلك إشعار بالنتيجة)',
+    'Light auto scan (checks each new receipt by itself and notifies you of the result)',
+  ],
   ['الباقي صح', 'Mark rest OK'],
   ['فتح الصورة', 'Open image'],
   ['إرسال الصورة', 'Send image'],
   ['إرسال الملف', 'Send file'],
   ['تغيير اللغة', 'Change language'],
-  ['الإسكندرية', 'Alexandria'],
   ['ملء الشاشة', 'Full screen'],
   ['بس التسلسل', 'but the sequence'],
   ['آخر نتيجة:', 'Last result:'],
@@ -1985,19 +2807,50 @@ const List<List<String>> _kEnPhrases = [
   ['فيه', 'There are'],
   ['لسه', 'yet'],
   ['أو', 'or'],
-  ['و', 'and']
+  ['و', 'and'],
+  // عامة: في الآخر علشان العبارات الأطول اللي فوق تتطبق الأول
+  ['إيصال/صورة', 'receipts/images'],
+  ['للمراجعة', 'to review'],
+  ['ناقص', 'missing'],
+  ['ماكينة', 'machine'],
+  ['ملاحظة تانية', 'more notes'],
+  ['إيصال', 'receipt'],
 ];
 
 // ───────────────────── ألوان تتأقلم مع الدارك مود ─────────────────────
 bool _isDark(BuildContext c) => Theme.of(c).brightness == Brightness.dark;
 
-Color _tintBg(BuildContext c, MaterialColor m, {bool soft = false, bool strong = false}) {
+Color _tintBg(
+  BuildContext c,
+  MaterialColor m, {
+  bool soft = false,
+  bool strong = false,
+}) {
   if (_isDark(c)) return m.shade900.withAlpha(strong ? 210 : 140);
   return strong ? m.shade300 : (soft ? m.shade50 : m.shade100);
 }
 
-Color _tintBorder(BuildContext c, MaterialColor m) => _isDark(c) ? m.shade300 : m.shade800;
-Color _tintFg(BuildContext c, MaterialColor m) => _isDark(c) ? m.shade200 : m.shade900;
+// "محتاج مراجعة": برتقالي هادي/مطفي بدل البرتقالي الصافي الفاقع (بيتستخدم في كل التطبيق)
+const MaterialColor kReviewTone = MaterialColor(0xFFDE8E43, <int, Color>{
+  50: Color(0xFFFFF5EC),
+  100: Color(0xFFFCE6D0),
+  200: Color(0xFFF7CFA6),
+  300: Color(0xFFF0B67C),
+  400: Color(0xFFE8A15C),
+  500: Color(0xFFDE8E43),
+  600: Color(0xFFC97A34),
+  700: Color(0xFFAC6429),
+  800: Color(0xFF8C5121),
+  900: Color(0xFF6E3F1A),
+});
+
+Color _tintBorder(BuildContext c, MaterialColor m) =>
+    _isDark(c) ? m.shade300 : m.shade800;
+Color _tintFg(BuildContext c, MaterialColor m) =>
+    _isDark(c) ? m.shade200 : m.shade900;
+// لون أيقونة/نص/خط حالة (أخضر/أحمر/...) مقروء في الفاتح والدارك
+Color _tone(BuildContext c, MaterialColor m) =>
+    _isDark(c) ? m.shade300 : m.shade700;
 
 // ───────────────────── الهيدر: اسم التطبيق + زراير اللغة والدارك ─────────────────────
 class AppTitle extends StatelessWidget {
@@ -2006,19 +2859,33 @@ class AppTitle extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    return Column(
+    return Row(
       mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const w.Text(
-          kAppName,
-          textDirection: TextDirection.ltr,
-          style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold, height: 1.1),
-        ),
-        w.Text(
-          kAppAuthor,
-          textDirection: TextDirection.ltr,
-          style: TextStyle(fontSize: 10, height: 1.2, color: cs.onSurfaceVariant),
+        Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const w.Text(
+              kAppName,
+              textDirection: TextDirection.ltr,
+              style: TextStyle(
+                fontSize: 18,
+                fontWeight: FontWeight.w800,
+                height: 1.1,
+                letterSpacing: 0.3,
+              ),
+            ),
+            w.Text(
+              kAppAuthor,
+              textDirection: TextDirection.ltr,
+              style: TextStyle(
+                fontSize: 10.5,
+                height: 1.2,
+                color: cs.onSurfaceVariant,
+              ),
+            ),
+          ],
         ),
       ],
     );
@@ -2059,10 +2926,17 @@ class _AppearanceSheet extends StatelessWidget {
     final ar = s.isAr;
     final cs = Theme.of(context).colorScheme;
     Widget label(String t) => Padding(
-          padding: const EdgeInsets.fromLTRB(4, 14, 4, 8),
-          child: w.Text(t, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
-        );
-    final order = [kDefaultSeed, for (var i = 0; i < kSeeds.length; i++) if (i != kDefaultSeed) i];
+      padding: const EdgeInsets.fromLTRB(4, 14, 4, 8),
+      child: w.Text(
+        t,
+        style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+      ),
+    );
+    final order = [
+      kDefaultSeed,
+      for (var i = 0; i < kSeeds.length; i++)
+        if (i != kDefaultSeed) i,
+    ];
     return SafeArea(
       child: SingleChildScrollView(
         padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
@@ -2074,12 +2948,22 @@ class _AppearanceSheet extends StatelessWidget {
             SegmentedButton<String>(
               showSelectedIcon: false,
               segments: [
-                ButtonSegment<String>(value: 'sys', label: w.Text(ar ? 'تلقائي' : 'Auto')),
-                const ButtonSegment<String>(value: 'ar', label: w.Text('العربية')),
-                const ButtonSegment<String>(value: 'en', label: w.Text('English')),
+                ButtonSegment<String>(
+                  value: 'sys',
+                  label: w.Text(ar ? 'تلقائي' : 'Auto'),
+                ),
+                const ButtonSegment<String>(
+                  value: 'ar',
+                  label: w.Text('العربية'),
+                ),
+                const ButtonSegment<String>(
+                  value: 'en',
+                  label: w.Text('English'),
+                ),
               ],
               selected: {s.langCode ?? 'sys'},
-              onSelectionChanged: (v) => s.setLang(v.first == 'sys' ? null : v.first),
+              onSelectionChanged: (v) =>
+                  s.setLang(v.first == 'sys' ? null : v.first),
             ),
             label(ar ? 'المظهر' : 'Theme'),
             SegmentedButton<ThemeMode>(
@@ -2122,12 +3006,18 @@ class _AppearanceSheet extends StatelessWidget {
                           color: kSeeds[i],
                           shape: BoxShape.circle,
                           border: Border.all(
-                            color: s.seedIndex == i ? cs.onSurface : Colors.transparent,
+                            color: s.seedIndex == i
+                                ? cs.onSurface
+                                : Colors.transparent,
                             width: 3,
                           ),
                         ),
                         child: s.seedIndex == i
-                            ? const Icon(Icons.check, color: Colors.white, size: 20)
+                            ? const Icon(
+                                Icons.check,
+                                color: Colors.white,
+                                size: 20,
+                              )
                             : null,
                       ),
                     ),
@@ -2146,17 +3036,26 @@ class TerminalInfo {
   final int orderNum;
   final int excelRow;
   final String unitName;
-  const TerminalInfo(this.orderNum, this.excelRow, this.unitName);
+  final bool
+  spare; // ماكينة احتياطي: بتتحسب في إجمالي الوحدة ومبتتعدّش ناقصة لو مظهرتش
+  const TerminalInfo(
+    this.orderNum,
+    this.excelRow,
+    this.unitName, {
+    this.spare = false,
+  });
 }
 
-// النسخة العامة: مفيش ماكينات ولا وحدات مكتوبة في الكود. كله بيتقرأ من ملف A2R_Settings.xlsx
+// النسخة العامة: مفيش ماكينات ولا وحدات مكتوبة في الكود.
+// كله بيتعلّم من الإيصالات نفسها (Terminal ID + Merchant ID + اسم الوحدة) وبيتحفظ في سجل الماكينات،
+// وتقدر تعدّله من شاشة إدارة الماكينات أو تستورده من ملف A2R_Settings.xlsx
 final Map<String, TerminalInfo> terminals = {};
 final Map<int, String> numToTid = {};
-final Map<String, String> tidFix = {};
+final Map<String, String> tidFix = {}; // رقم ترمنل بيتقري غلط -> الرقم الصح
 final Map<String, String> tidAlias = {};
-final Map<String, int> merchantCodeMap = {};
+final Map<String, int> merchantCodeMap = {}; // Merchant ID -> رقم الوحدة
 final List<MapEntry<List<String>, int>> nameHints = [];
-final Map<int, String> rowNames = {};
+final Map<int, String> rowNames = {}; // رقم الوحدة -> اسمها
 
 // ════════════════════════════════════════════════════════════════════
 // سجل الماكينات (المصدر الأساسي). سطر واحد = ماكينة واحدة، والترتيب في القايمة = رقم الماكينة (index + 1)
@@ -2166,7 +3065,8 @@ class MachineRow {
   String tid;
   String unit; // اسم الوحدة (عربي أو إنجليزي)
   String merchant; // MERCHANT ID: هو اللي بيجمّع الماكينات في إجمالي واحد
-  String status; // active | off (إجازة)
+  String status; // active | off (معطّلة: مبتتحسبش ناقصة)
+  bool spare; // احتياطي: بتتحسب في إجمالي الوحدة ومبتتعدّش ناقصة
   bool auto; // اتعلّمت تلقائي من الفحص
   bool lockName; // الاسم اتعدّل يدوي: الفحص ما يغيّرهوش
   bool lockMerch;
@@ -2180,6 +3080,7 @@ class MachineRow {
     this.unit = '',
     this.merchant = '',
     this.status = 'active',
+    this.spare = false,
     this.auto = false,
     this.lockName = false,
     this.lockMerch = false,
@@ -2191,36 +3092,40 @@ class MachineRow {
   bool get reserved => tid.isEmpty;
 
   Map<String, dynamic> toJson() => {
-        'tid': tid,
-        'unit': unit,
-        'merchant': merchant,
-        'status': status,
-        'auto': auto,
-        'lockName': lockName,
-        'lockMerch': lockMerch,
-        'flag': flag,
-        'unplaced': unplaced,
-        'votes': votes,
-      };
+    'tid': tid,
+    'unit': unit,
+    'merchant': merchant,
+    'status': status,
+    'spare': spare,
+    'auto': auto,
+    'lockName': lockName,
+    'lockMerch': lockMerch,
+    'flag': flag,
+    'unplaced': unplaced,
+    'votes': votes,
+  };
 
   static MachineRow fromJson(Map<String, dynamic> j) => MachineRow(
-        tid: (j['tid'] ?? '').toString(),
-        unit: (j['unit'] ?? '').toString(),
-        merchant: (j['merchant'] ?? '').toString(),
-        status: (j['status'] ?? 'active').toString(),
-        auto: j['auto'] == true,
-        lockName: j['lockName'] == true,
-        lockMerch: j['lockMerch'] == true,
-        flag: (j['flag'] ?? '').toString(),
-        unplaced: j['unplaced'] == true,
-        votes: {
-          for (final e in ((j['votes'] as Map?) ?? {}).entries) e.key.toString(): (e.value as num).toInt()
-        },
-      );
+    tid: (j['tid'] ?? '').toString(),
+    unit: (j['unit'] ?? '').toString(),
+    merchant: (j['merchant'] ?? '').toString(),
+    status: (j['status'] ?? 'active').toString() == 'off' ? 'off' : 'active',
+    spare: j['spare'] == true,
+    auto: j['auto'] == true,
+    lockName: j['lockName'] == true,
+    lockMerch: j['lockMerch'] == true,
+    flag: (j['flag'] ?? '').toString(),
+    unplaced: j['unplaced'] == true,
+    votes: {
+      for (final e in ((j['votes'] as Map?) ?? {}).entries)
+        e.key.toString(): (e.value as num).toInt(),
+    },
+  );
 }
 
 final List<MachineRow> registry = [];
 final String registryPath = '$baseDir/.app_registry.json';
+final String settingsPath = '$baseDir/A2R_Settings.xlsx';
 bool _regLoaded = false;
 final List<String> registryWarnings = []; // تنبيهات الفحص الحالي
 
@@ -2241,19 +3146,21 @@ MachineRow? machineByTid(String tid) {
   return null;
 }
 
-// الماكينات اللي لو ما ظهرتش في اليوم تتنبّه عليها: مش المحجوزة ومش الإجازة
+// الماكينات اللي لو ما ظهرتش في اليوم تتنبّه عليها: مش المحجوزة ولا المعطّلة ولا الاحتياطي
 List<int> expectedMachineNums() {
   final out = <int>[];
   for (var i = 0; i < registry.length; i++) {
     final m = registry[i];
-    if (!m.reserved && m.status == 'active') out.add(i + 1);
+    if (!m.reserved && m.status == 'active' && !m.spare) out.add(i + 1);
   }
   return out;
 }
 
 String _unitNameOfRow(int row) {
   for (final m in registry) {
-    if (m.row == row && m.lockName && m.unit.trim().isNotEmpty) return m.unit.trim();
+    if (m.row == row && m.lockName && m.unit.trim().isNotEmpty) {
+      return m.unit.trim();
+    }
   }
   for (final m in registry) {
     if (m.row == row && m.unit.trim().isNotEmpty) return m.unit.trim();
@@ -2261,7 +3168,7 @@ String _unitNameOfRow(int row) {
   return 'وحدة $row';
 }
 
-// بيبني الفهارس القديمة من السجل. لازم يتنده بعد أي تغيير في registry
+// بيبني الفهارس من السجل. لازم يتنده بعد أي تغيير في registry
 void rebuildFromRegistry() {
   terminals.clear();
   numToTid.clear();
@@ -2280,6 +3187,18 @@ void rebuildFromRegistry() {
       }
     }
     if (row == null) {
+      // من غير Merchant ID: نفس الاسم بالظبط = نفس الوحدة
+      final k = _normUnit(m.unit);
+      if (m.merchant.isEmpty && k.isNotEmpty) {
+        for (final e in reps.entries) {
+          if (e.value.merchant.isEmpty && _normUnit(e.value.unit) == k) {
+            row = e.key;
+            break;
+          }
+        }
+      }
+    }
+    if (row == null) {
       row = ++next;
       reps[row] = m;
     }
@@ -2289,9 +3208,11 @@ void rebuildFromRegistry() {
     final m = registry[i];
     final name = _unitNameOfRow(m.row);
     rowNames.putIfAbsent(m.row, () => name);
-    if (m.merchant.isNotEmpty) merchantCodeMap.putIfAbsent(m.merchant, () => m.row);
+    if (m.merchant.isNotEmpty) {
+      merchantCodeMap.putIfAbsent(m.merchant, () => m.row);
+    }
     if (!m.reserved) {
-      terminals[m.tid] = TerminalInfo(i + 1, m.row, name);
+      terminals[m.tid] = TerminalInfo(i + 1, m.row, name, spare: m.spare);
       numToTid[i + 1] = m.tid;
     }
   }
@@ -2299,48 +3220,43 @@ void rebuildFromRegistry() {
 
 void saveRegistry() {
   try {
-    File(registryPath)
-      ..createSync(recursive: true)
-      ..writeAsStringSync(jsonEncode(registry.map((m) => m.toJson()).toList()));
+    final f = File('$registryPath.tmp')..createSync(recursive: true);
+    f.writeAsStringSync(
+      jsonEncode({
+        'v': 2,
+        'machines': registry.map((m) => m.toJson()).toList(),
+        'fixes': tidFix,
+      }),
+    );
+    f.renameSync(registryPath);
   } catch (e) {
     _dbg('registry save error: $e');
   }
 }
 
-// أول تشغيل: لو فيه A2R_Settings.xlsx قديم بيتنقل مرة واحدة لجوه السجل. غير كده السجل بيبدأ فاضي.
+// أول تشغيل: لو فيه A2R_Settings.xlsx (من النسخة القديمة أو انت عامله) بيتنقل مرة واحدة لجوه السجل.
+// غير كده السجل بيبدأ فاضي وبيتملي من الإيصالات.
 Future<void> loadRegistry() async {
   if (_regLoaded) return;
   try {
     final f = File(registryPath);
     if (f.existsSync()) {
-      final l = jsonDecode(f.readAsStringSync());
+      final j = jsonDecode(f.readAsStringSync());
+      final list = j is Map ? j['machines'] : j;
       registry.clear();
-      if (l is List) {
-        for (final e in l.whereType<Map>()) {
+      if (list is List) {
+        for (final e in list.whereType<Map>()) {
           registry.add(MachineRow.fromJson(Map<String, dynamic>.from(e)));
         }
       }
-    } else if (File(settingsPath).existsSync()) {
-      await loadSettingsFromExcel(force: true);
-      registry.clear();
-      final byNum = terminals.entries.toList()..sort((a, b) => a.value.orderNum.compareTo(b.value.orderNum));
-      for (final e in byNum) {
-        var mc = '';
-        for (final k in merchantCodeMap.entries) {
-          if (k.value == e.value.excelRow) {
-            mc = k.key;
-            break;
-          }
-        }
-        registry.add(MachineRow(
-          tid: e.key,
-          unit: e.value.unitName,
-          merchant: mc,
-          lockName: true,
-          lockMerch: mc.isNotEmpty,
-        ));
+      tidFix.clear();
+      if (j is Map && j['fixes'] is Map) {
+        (j['fixes'] as Map).forEach((k, v) {
+          tidFix[k.toString()] = v.toString();
+        });
       }
-      saveRegistry();
+    } else if (File(settingsPath).existsSync()) {
+      importRegistryFromExcel(settingsPath);
     }
     _regLoaded = true;
   } catch (e) {
@@ -2376,7 +3292,7 @@ String? registerLearned(String tid, String? name, String? mid) {
       if (!m.reserved || m.merchant.isNotEmpty || m.unit.isEmpty) continue;
       final o = _normUnit(m.unit);
       final mx = math.max(o.length, k.length);
-      if (o == k || (mx >= 6 && _editDistance(o, k) <= (mx * 0.15).floor())) {
+      if (o == k || (mx >= 6 && _editDist(o, k) <= (mx * 0.15).floor())) {
         slot = m;
         how = 'name';
         break;
@@ -2391,23 +3307,39 @@ String? registerLearned(String tid, String? name, String? mid) {
     if (slot.unit.isEmpty && name != null) slot.unit = name;
     if (how == 'name') slot.flag = 'by-name';
     _dbg('RESERVED FILLED ($how) $tid -> ماكينة ${registry.indexOf(slot) + 1}');
-    registryWarnings.add('ماكينة ${registry.indexOf(slot) + 1} (${slot.unit}) اتملت من مكان محجوز'
-        '${how == 'name' ? ' بالاسم فقط - اتأكد' : ''}');
+    registryWarnings.add(
+      'ماكينة ${registry.indexOf(slot) + 1} (${slot.unit}) اتملت من مكان محجوز'
+      '${how == 'name' ? ' بالاسم فقط - اتأكد' : ''}',
+    );
   } else {
     var flag = '';
     if (mid == null) {
       flag = hadRows ? 'no-merchant' : '';
-    } else if (hadRows && !firstScan && !registry.any((m) => merchantEq(m.merchant, mid))) {
+    } else if (hadRows &&
+        !firstScan &&
+        !registry.any((m) => merchantEq(m.merchant, mid))) {
       flag = 'new-unit';
     }
     slot = MachineRow(
-        tid: tid, unit: name ?? '', merchant: mid ?? '', auto: true, flag: flag, unplaced: !firstScan);
+      tid: tid,
+      unit: name ?? '',
+      merchant: mid ?? '',
+      auto: true,
+      flag: flag,
+      unplaced: !firstScan,
+    );
     registry.add(slot);
-    _dbg('NEW TERMINAL $tid -> ${name ?? '?'} merchant=${mid ?? '?'} (ماكينة ${registry.length}) flag=$flag');
-    if (flag.isNotEmpty) {
-      registryWarnings.add('ماكينة جديدة ${registry.length} ($tid): '
-          '${flag == 'new-unit' ? 'Merchant ID مش مطابق لأي وحدة - اتضافت كوحدة جديدة' : 'Merchant ID مش مقروء - مش معروف بتتبع أنهي وحدة'}');
-    }
+    _dbg(
+      'NEW TERMINAL $tid -> ${name ?? '?'} merchant=${mid ?? '?'} (ماكينة ${registry.length}) flag=$flag',
+    );
+    registryWarnings.add(
+      'ماكينة جديدة اتسجلت ${registry.length} ($tid${name != null ? ' - $name' : ''})'
+      '${flag == 'new-unit'
+          ? ': Merchant ID مش مطابق لأي وحدة - اتضافت كوحدة جديدة'
+          : flag == 'no-merchant'
+          ? ': Merchant ID مش مقروء - مش معروف بتتبع أنهي وحدة'
+          : ''}',
+    );
   }
   if (name != null) slot.votes[name] = (slot.votes[name] ?? 0) + 1;
   _learnedThisRun.add(tid);
@@ -2430,7 +3362,6 @@ void refreshItemFromRegistry(ReceiptItem it) {
 }
 
 // الماكينة الجديدة (بعد أول فحص) بنفس الـ Merchant ID لوحدة موجودة: بتتحط تحت آخر ماكينة من الوحدة دي.
-// بتتنده بعد ما الباتشات تتقرا، لأن الصور اللي اتقرت قبلها شايلة رقم ماكينة ولو اتزحزح في النص هيبقى غلط.
 // بترجع true لو حركت أي ماكينة. بتنده rebuildFromRegistry وsaveRegistry بنفسها.
 bool regroupNewMachines() {
   final pending = registry.where((m) => m.unplaced && m.auto).toList();
@@ -2440,7 +3371,7 @@ bool regroupNewMachines() {
     }
     return false;
   }
-  final waiting = pending.toSet(); // لسه ما اتحطتش: ما تتحسبش ضمن "آخر ماكينة في الوحدة"
+  final waiting = pending.toSet();
   var moved = false;
   for (final m in pending) {
     waiting.remove(m);
@@ -2459,7 +3390,9 @@ bool regroupNewMachines() {
     final at = from < last ? last : last + 1;
     registry.insert(at, m);
     moved = true;
-    registryWarnings.add('ماكينة ${m.tid} اتحطت رقم ${at + 1} جنب وحدتها (${m.unit}) - الأرقام اللي بعدها اتزحزحت');
+    registryWarnings.add(
+      'ماكينة ${m.tid} اتحطت رقم ${at + 1} جنب وحدتها (${m.unit}) - الأرقام اللي بعدها اتزحزحت',
+    );
   }
   for (final m in registry) {
     m.unplaced = false;
@@ -2469,25 +3402,687 @@ bool regroupNewMachines() {
   return moved;
 }
 
-// بيبني الفهارس (رقم الماكينة -> TID ، رقم الصف -> اسم الوحدة) من الماكينات المحمّلة
-void rebuildTerminalIndexes() {
-  numToTid.clear();
-  rowNames.clear();
-  for (final e in terminals.entries) {
-    numToTid[e.value.orderNum] = e.key;
-    rowNames.putIfAbsent(e.value.excelRow, () => e.value.unitName);
+int get machineCount {
+  var m = 0;
+  for (final k in numToTid.keys) {
+    if (k > m) m = k;
+  }
+  return m;
+}
+
+// ───────────── تعلّم الماكينات والوحدات من الإيصالات ─────────────
+String _normUnit(String s) =>
+    s.toUpperCase().replaceAll(RegExp(r'[^A-Z0-9\u0600-\u06FF]'), '');
+
+String? _cleanUnitName(String raw) {
+  final s = raw
+      .replaceAll(RegExp(r'[^A-Za-z0-9\u0600-\u06FF \-]'), ' ')
+      .replaceAll(RegExp(r'\s+'), ' ')
+      .trim();
+  final letters = RegExp(r'[A-Za-z\u0600-\u06FF]').allMatches(s).length;
+  final digits = RegExp(r'\d').allMatches(s).length;
+  if (letters < 4 || digits > letters) return null;
+  return s.length > 40 ? s.substring(0, 40).trim() : s;
+}
+
+// اسم الوحدة المكتوب على الإيصال: بعد كلمة MERCHANT NAME لو موجودة، وإلا أول سطر اسم في أعلى الإيصال
+String? extractUnitName(List<String> texts) {
+  final label = RegExp(
+    r'MERCHANT\s*NAME\s*[:\-]?\s*(.+)',
+    caseSensitive: false,
+  );
+  for (final t in texts) {
+    for (final l in t.split('\n')) {
+      final m = label.firstMatch(l.trim());
+      if (m != null) {
+        final n = _cleanUnitName(m.group(1)!);
+        if (n != null) return n;
+      }
+    }
+  }
+  // بعض البنوك بتكتب اسم التاجر بالشكل "EC <الاسم> TRF" (حتى لو OCR دمجه مع سطر تاني)
+  final ecRe = RegExp(r'\bE\s?C\s+([A-Z0-9][A-Z0-9 \-]{2,40}?)\s+TR[FE]\b');
+  final ecFound = <String>[];
+  for (final t in texts) {
+    for (final l in t.split('\n')) {
+      final m = ecRe.firstMatch(l.toUpperCase());
+      if (m != null) {
+        final n = _cleanUnitName('EC ${m.group(1)!.trim()} TRF');
+        if (n != null) ecFound.add(n);
+      }
+    }
+  }
+  final ecBest = mostCommon(ecFound)?.key;
+  if (ecBest != null) return ecBest;
+  final skip = RegExp(
+    r'NATIONAL|BANK|\bNBE\b|EGYPT|RECEIPT|CUSTOMER|COPY|MERCHANT|TERMINAL|BATCH|DATE|TIME|SALE|TOTAL|AMOUNT|VISA|MASTER|MEEZ|THANK|SUCCESS|CLOSED|CARD|APPROVAL|\bRRN\b|TRACE|VERSION|GRAND|REPORT|SETTLEMENT|\bST\b|STREET|ROAD|INSIDE|NEXT\s*TO',
+    caseSensitive: false,
+  );
+  // اسم الوحدة غالباً بيبقى تحت سطر اسم البنك على طول (قبل سطر العنوان)
+  final bankLine = RegExp(
+    r'BANK\s*OF\s*EGYPT|NATIONAL\s*BANK|^\s*NBE\s*$',
+    caseSensitive: false,
+  );
+  for (final t in texts) {
+    final ls = t
+        .split('\n')
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList();
+    for (var i = 0; i < ls.length; i++) {
+      if (!bankLine.hasMatch(ls[i])) continue;
+      for (var j = i + 1; j < ls.length && j <= i + 3; j++) {
+        if (skip.hasMatch(ls[j])) continue;
+        final n = _cleanUnitName(ls[j]);
+        if (n != null) return n;
+      }
+      break;
+    }
+  }
+  for (final t in texts) {
+    var seen = 0;
+    for (final raw in t.split('\n')) {
+      final l = raw.trim();
+      if (l.isEmpty) continue;
+      if (++seen > 8) break;
+      if (skip.hasMatch(l)) continue;
+      final n = _cleanUnitName(l);
+      if (n != null) return n;
+    }
+  }
+  return null;
+}
+
+// الـ MERCHANT ID المكتوب على الإيصال (الأكتر تكراراً بين القراءات)
+// 1) الشكل المعتاد: كلمة MERCHANT ID (أو غلطات قراءتها زي 1D / MID) وبعدها الرقم، حتى لو في سطر تاني.
+//    ما بيعديش على كلمة TERMINAL / TID علشان ما ياخدش رقم الترمنل بالغلط.
+// 2) احتياطي: لو الكلمة موجودة والرقم بعيد عنها: رقم واحد بس من 10 لـ 16 رقم في النص.
+//    لو فيه أكتر من رقم أو النص إيصال دفع (RRN / APPROVAL): مفيش تخمين.
+String? extractMerchantId(List<String> texts) {
+  final found = <String>[];
+  final re = RegExp(
+    r"(?:MERCH\w*\s*(?:ID|I0|1D|IO|10|NO|N0)|\bMID)\W{0,3}(?:(?!TERMINAL|TID|\d)[\s\S]){0,40}?(\d[\d\s/]{6,18}\d)",
+    caseSensitive: false,
+  );
+  for (final t in texts) {
+    for (final m in re.allMatches(t)) {
+      final d = m.group(1)!.replaceAll('/', '7').replaceAll(RegExp(r'\D'), '');
+      if (d.length >= 8 && d.length <= 16) found.add(d);
+    }
+  }
+  final best = mostCommon(found)?.key;
+  if (best != null) return best;
+  final hint = RegExp(r'MERCH|\bMID\b', caseSensitive: false);
+  final payish = RegExp(r'RRN|APPROVAL|AUTH', caseSensitive: false);
+  final lone = RegExp(r'(?<![\d*])(\d[\d ]{8,20}\d)(?![\d*])');
+  for (final t in texts) {
+    if (!hint.hasMatch(t) || payish.hasMatch(t)) continue;
+    final c = <String>{};
+    for (final m in lone.allMatches(t)) {
+      final d = m.group(1)!.replaceAll(RegExp(r'\D'), '');
+      if (d.length >= 10 && d.length <= 16) c.add(d);
+    }
+    if (c.length == 1) return c.first;
+  }
+  return null;
+}
+
+// السطور اللي فيها MERCHANT أو رقم طويل: بتتكتب في السجل لما الـ Merchant ID ما يتقراش
+String _merchSnippet(List<String> texts) {
+  final out = <String>[];
+  final re = RegExp(r'MERCH|\bMID\b|\d{10,}', caseSensitive: false);
+  for (final t in texts) {
+    for (final l in t.split('\n')) {
+      if (re.hasMatch(l)) out.add(l.trim());
+    }
+  }
+  final s = out.take(8).join(' | ');
+  return s.length > 400 ? s.substring(0, 400) : s;
+}
+
+// لو الـ MERCHANT ID ده متسجل قبل كده بنرجّع رقم وحدته (تطابق كامل بس، من غير تقريب)
+int? _rowForMerchant(String mid) {
+  for (final e in merchantCodeMap.entries) {
+    if (merchantEq(e.key, mid)) return e.value;
+  }
+  return null;
+}
+
+// بتكمّل Merchant ID الناقص، وبتصوّت على الاسم (إلا لو انت قفلته). أي تعارض بيتسجل تنبيه بس، مش بيغيّر حاجة.
+void learnMerchant(String tid, List<String> texts) {
+  final m = machineByTid(tid);
+  if (m == null) return;
+  var ch = false;
+  final mid = extractMerchantId(texts);
+  if (mid == null && m.merchant.isEmpty) {
+    _dbg('NO MERCHANT $tid: ${_merchSnippet(texts)}');
+  }
+  if (mid != null) {
+    if (m.merchant.isEmpty && !m.lockMerch) {
+      m.merchant = mid;
+      if (m.flag == 'no-merchant') m.flag = '';
+      ch = true;
+    } else if (m.merchant.isNotEmpty && !merchantEq(m.merchant, mid)) {
+      final msg =
+          'ماكينة ${registry.indexOf(m) + 1} ($tid): الـ Merchant ID المقروء $mid مختلف عن المسجل ${m.merchant}';
+      if (!registryWarnings.contains(msg)) registryWarnings.add(msg);
+    }
+  }
+  if (!m.lockName) {
+    final nm = extractUnitName(texts);
+    if (nm != null) {
+      m.votes[nm] = (m.votes[nm] ?? 0) + 1;
+      final best = m.votes.entries
+          .reduce((a, b) => a.value >= b.value ? a : b)
+          .key;
+      if (best != m.unit) {
+        m.unit = best;
+        ch = true;
+      }
+    }
+  }
+  if (ch) {
+    rebuildFromRegistry();
+    saveRegistry();
   }
 }
 
-List<int> machineNums() => numToTid.keys.toList()..sort();
-
-String machineLabel(int i) {
-  final t = terminals[numToTid[i]];
-  return 'ماكينة $i${t == null || t.unitName.isEmpty ? '' : ' - ${t.unitName}'}';
+// كل قراءات TERMINAL ID الموجودة في النص (مش أول واحدة بس)
+List<String> _tidLabeledAll(String t) {
+  final out = <String>[];
+  for (final m in RegExp(
+    r"TERMINAL\s*(?:ID)?\D{0,15}?(\d[\d\s/]{6,13}\d)",
+    caseSensitive: false,
+  ).allMatches(t)) {
+    final raw = m.group(1)!.replaceAll('/', '7').replaceAll(RegExp(r'\D'), '');
+    if (raw.length < 8 || raw.length > 9) continue;
+    final d = raw.substring(raw.length - 8);
+    out.add(tidFix[d] ?? d);
+  }
+  return out;
 }
 
-// ───────────────────── خوارزميات الاستخراج (منقولة من نسخة البايثون) ─────────────────────
+final Set<String> _learnedThisRun = <String>{}; // ماكينات اتسجلت في الفحص الحالي
 
+int _digitDiff(String a, String b) {
+  if (a.length != b.length) return 99;
+  var d = 0;
+  for (var i = 0; i < a.length; i++) {
+    if (a[i] != b[i]) d++;
+  }
+  return d;
+}
+
+int? _existingRowForName(String name) {
+  final k = _normUnit(name);
+  for (final e in rowNames.entries) {
+    final o = _normUnit(e.value);
+    if (o == k) return e.key;
+    final mx = math.max(o.length, k.length);
+    if (mx >= 6 && _editDist(o, k) <= (mx * 0.15).floor()) return e.key;
+  }
+  return null;
+}
+
+// أرقام الترمنل في نفس البنك بتختلف أحياناً في رقم واحد بس، فمينفعش نعتبر الفرق ده غلطة قراءة.
+// نعتبره غلطة بس لو اسم الوحدة المطبوع على الإيصال هو نفس وحدة الماكينة المعروفة.
+// بيرجّع: رقم الماكينة المعروفة (نفس الماكينة)، أو '?' (مش قادر أحدد)، أو '' (ماكينة مختلفة فعلاً)
+String _nearKnown(String tid, List<String> texts) {
+  String? near;
+  for (final k in terminals.keys) {
+    if (_digitDiff(k, tid) <= 1) {
+      near = k;
+      break;
+    }
+  }
+  if (near == null) return '';
+  final nm = extractUnitName(texts);
+  if (nm == null) return '?';
+  final r = _existingRowForName(nm);
+  if (r != null && r == terminals[near]!.excelRow) return near;
+  return '';
+}
+
+// تعلّم "حذر" من إيصالات الدفع: ماكينة جديدة بس لو رقمها اتقرا مرتين على الأقل، ووحدتها معروفة أصلاً،
+// ومش غلطة رقم واحد من ماكينة معروفة. غير كده بنسيبها من غير ما نخترع ماكينة.
+String? _discoverTerminalStrict(List<String> texts) {
+  final counts = <String, int>{};
+  for (final t in texts) {
+    for (final d in _tidLabeledAll(t)) {
+      counts[d] = (counts[d] ?? 0) + 1;
+    }
+  }
+  if (counts.isEmpty) return null;
+  final best = counts.entries.reduce((a, b) => a.value >= b.value ? a : b);
+  final tid = best.key;
+  if (terminals.containsKey(tid)) return tid;
+  final nk = _nearKnown(tid, texts);
+  if (nk == '?') return null;
+  if (nk.isNotEmpty) return nk;
+  if (best.value < 2) return null;
+  final mid = extractMerchantId(texts);
+  final uname = extractUnitName(texts);
+  final knownUnit =
+      (mid != null && _rowForMerchant(mid) != null) ||
+      (uname != null && _existingRowForName(uname) != null);
+  if (!knownUnit && best.value < 5) return null;
+  return registerLearned(tid, uname, mid);
+}
+
+// ماكينة جديدة مكتوبة على الإيصال (Terminal ID) ومش في السجل: بنسجّلها هي ووحدتها
+String? discoverTerminal(List<String> texts, {bool strict = false}) {
+  if (strict) return _discoverTerminalStrict(texts);
+  final counts = <String, int>{};
+  final midNow = extractMerchantId(texts);
+  bool inMerchant(String d) => midNow != null && midNow.contains(d);
+  for (final t in texts) {
+    final d = _tidLabeledRaw(t);
+    if (d != null && !inMerchant(d)) counts[d] = (counts[d] ?? 0) + 1;
+  }
+  if (counts.isEmpty) {
+    // لو الـ OCR لخبط ترتيب الأسطر: رقم من 8 أرقام واقف لوحده (مش تاريخ ولا جزء من MERCHANT ID)
+    for (final t in texts) {
+      for (final m in RegExp(r'(?<!\d)(\d{8})(?!\d)').allMatches(t)) {
+        final raw = m.group(1)!;
+        if (raw.startsWith('20') ||
+            raw.startsWith('19') ||
+            raw.startsWith('00'))
+          continue;
+        final d = tidFix[raw] ?? raw;
+        if (!inMerchant(d)) counts[d] = (counts[d] ?? 0) + 1;
+      }
+    }
+  }
+  if (counts.isEmpty) return null;
+  // قراءتين مختلفتين بنفس القوة = مش متأكدين: الأفضل نسيبها للمراجعة بدل ما نسجّل ماكينة غلط
+  final ranked = counts.entries.toList()
+    ..sort((a, b) => b.value.compareTo(a.value));
+  if (ranked.length > 1 &&
+      ranked[0].value == ranked[1].value &&
+      !terminals.containsKey(ranked[0].key) &&
+      !terminals.containsKey(ranked[1].key)) {
+    return null;
+  }
+  final tid = ranked.first.key;
+  if (terminals.containsKey(tid)) return tid;
+  final nk = _nearKnown(tid, texts);
+  if (nk == '?') return null;
+  if (nk.isNotEmpty) return nk;
+  final name = extractUnitName(texts);
+  final mid = extractMerchantId(texts);
+  return registerLearned(tid, name, mid);
+}
+
+// ───────── الماكينات المعطّلة (مبتتحسبش ناقصة): متخزنة في السجل نفسه (status = off) ─────────
+Set<int> loadIgnoredMachines() {
+  final out = <int>{};
+  for (var i = 0; i < registry.length; i++) {
+    if (registry[i].status == 'off') out.add(i + 1);
+  }
+  return out;
+}
+
+void saveIgnoredMachines(Set<int> s) {
+  for (var i = 0; i < registry.length; i++) {
+    registry[i].status = s.contains(i + 1) ? 'off' : 'active';
+  }
+  saveRegistry();
+}
+
+// ───────── ملف الإعدادات A2R_Settings.xlsx (استيراد / تصدير السجل) — من غير أي مكتبة إكسيل ─────────
+String _xmlUnesc(String s) => s
+    .replaceAll('&lt;', '<')
+    .replaceAll('&gt;', '>')
+    .replaceAll('&quot;', '"')
+    .replaceAll('&apos;', "'")
+    .replaceAll('&amp;', '&');
+
+Map<String, List<List<String>>> _readXlsxSheets(List<int> bytes) {
+  final arc = ZipDecoder().decodeBytes(bytes);
+  String? text(String n) {
+    for (final f in arc.files) {
+      if (f.isFile && f.name == n) {
+        return utf8.decode(f.content as List<int>, allowMalformed: true);
+      }
+    }
+    return null;
+  }
+
+  final shared = <String>[];
+  final ss = text('xl/sharedStrings.xml');
+  if (ss != null) {
+    for (final si in RegExp(
+      r'<si\b[^>]*?(?:/>|>.*?</si>)',
+      dotAll: true,
+    ).allMatches(ss)) {
+      final sb = StringBuffer();
+      for (final tm in RegExp(
+        r'<t\b[^>]*?>(.*?)</t>',
+        dotAll: true,
+      ).allMatches(si.group(0)!)) {
+        sb.write(_xmlUnesc(tm.group(1)!));
+      }
+      shared.add(sb.toString());
+    }
+  }
+  final wb = text('xl/workbook.xml') ?? '';
+  final rels = text('xl/_rels/workbook.xml.rels') ?? '';
+  final relTarget = <String, String>{};
+  for (final m in RegExp(r'<Relationship\b[^>]*>').allMatches(rels)) {
+    final tag = m.group(0)!;
+    final id = RegExp(r'\bId="([^"]+)"').firstMatch(tag)?.group(1);
+    final tg = RegExp(r'\bTarget="([^"]+)"').firstMatch(tag)?.group(1);
+    if (id != null && tg != null) {
+      relTarget[id] = tg.startsWith('/') ? tg.substring(1) : 'xl/$tg';
+    }
+  }
+  final out = <String, List<List<String>>>{};
+  for (final sm in RegExp(r'<sheet\b[^>]*>').allMatches(wb)) {
+    final tag = sm.group(0)!;
+    final name = _xmlUnesc(
+      RegExp(r'\bname="([^"]*)"').firstMatch(tag)?.group(1) ?? '',
+    );
+    final rid = RegExp(r'\br:id="([^"]+)"').firstMatch(tag)?.group(1);
+    final path = rid == null ? null : relTarget[rid];
+    final xml = path == null ? null : text(path);
+    if (xml == null || name.isEmpty) continue;
+    final rows = <List<String>>[];
+    for (final rm in RegExp(
+      r'<row\b[^>]*?(?:/>|>.*?</row>)',
+      dotAll: true,
+    ).allMatches(xml)) {
+      final row = <String>[];
+      for (final cm in RegExp(
+        r'<c\b[^>]*?(?:/>|>.*?</c>)',
+        dotAll: true,
+      ).allMatches(rm.group(0)!)) {
+        final cell = cm.group(0)!;
+        final open = RegExp(r'<c\b[^>]*?/?>').firstMatch(cell)!.group(0)!;
+        final ref = RegExp(r'\br="([A-Z]+)\d+"').firstMatch(open)?.group(1);
+        final ty = RegExp(r'\bt="([^"]*)"').firstMatch(open)?.group(1);
+        var v = '';
+        if (ty == 'inlineStr') {
+          final sb = StringBuffer();
+          for (final tm in RegExp(
+            r'<t\b[^>]*?>(.*?)</t>',
+            dotAll: true,
+          ).allMatches(cell)) {
+            sb.write(_xmlUnesc(tm.group(1)!));
+          }
+          v = sb.toString();
+        } else {
+          final raw = RegExp(r'<v>(.*?)</v>', dotAll: true).firstMatch(cell);
+          v = raw == null ? '' : _xmlUnesc(raw.group(1)!);
+          if (ty == 's') {
+            final i = int.tryParse(v);
+            v = (i != null && i >= 0 && i < shared.length) ? shared[i] : '';
+          } else if (ty == null || ty == 'n') {
+            final d = double.tryParse(v);
+            if (d != null && d == d.roundToDouble() && d.abs() < 1e15) {
+              v = d.toInt().toString();
+            }
+          }
+        }
+        if (ref != null) {
+          final idx = _colNum(ref) - 1;
+          while (row.length < idx) {
+            row.add('');
+          }
+        }
+        row.add(v.trim());
+      }
+      rows.add(row);
+    }
+    out[name] = rows;
+  }
+  return out;
+}
+
+String _xmlEsc(String s) =>
+    s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+
+String _colName(int n) {
+  var s = '';
+  while (n > 0) {
+    final r = (n - 1) % 26;
+    s = String.fromCharCode(65 + r) + s;
+    n = (n - 1) ~/ 26;
+  }
+  return s;
+}
+
+// ملف xlsx بسيط (نصوص بس) من صفحات: اسم الصفحة -> صفوف
+List<int> _buildSimpleXlsx(Map<String, List<List<String>>> sheets) {
+  final arc = Archive();
+  void add(String name, String content) {
+    final b = utf8.encode(content);
+    arc.addFile(ArchiveFile(name, b.length, b));
+  }
+
+  final names = sheets.keys.toList();
+  add(
+    '[Content_Types].xml',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        '${[for (var i = 1; i <= names.length; i++) '<Override PartName="/xl/worksheets/sheet$i.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'].join()}'
+        '</Types>',
+  );
+  add(
+    '_rels/.rels',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+        '</Relationships>',
+  );
+  add(
+    'xl/workbook.xml',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>'
+        '${[for (var i = 1; i <= names.length; i++) '<sheet name="${_xmlEsc(names[i - 1]).replaceAll('"', '&quot;')}" sheetId="$i" r:id="rId$i"/>'].join()}'
+        '</sheets></workbook>',
+  );
+  add(
+    'xl/_rels/workbook.xml.rels',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '${[for (var i = 1; i <= names.length; i++) '<Relationship Id="rId$i" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet$i.xml"/>'].join()}'
+        '</Relationships>',
+  );
+  for (var i = 0; i < names.length; i++) {
+    final rows = sheets[names[i]]!;
+    final sb = StringBuffer(
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+      '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>',
+    );
+    for (var r = 0; r < rows.length; r++) {
+      sb.write('<row r="${r + 1}">');
+      for (var c = 0; c < rows[r].length; c++) {
+        final v = rows[r][c];
+        if (v.isEmpty) continue;
+        sb.write(
+          '<c r="${_colName(c + 1)}${r + 1}" t="inlineStr"><is><t xml:space="preserve">${_xmlEsc(v)}</t></is></c>',
+        );
+      }
+      sb.write('</row>');
+    }
+    sb.write('</sheetData></worksheet>');
+    add('xl/worksheets/sheet${i + 1}.xml', sb.toString());
+  }
+  return ZipEncoder().encode(arc) ?? <int>[];
+}
+
+String? _cleanTid(String raw) {
+  var d = raw.replaceAll(RegExp(r'\D'), '');
+  if (d.length > 8) d = d.substring(d.length - 8);
+  return d.length == 8 ? d : null;
+}
+
+// استيراد من ملف إكسيل: بيستبدل السجل كله. بيقبل صفحة Machines (الجديدة) أو Terminals + Merchant_Codes (القديمة)
+// وصفحة TID_Fixes لو موجودة. بيرجّع عدد الماكينات اللي اتقرت (0 = مفيش حاجة اتغيرت).
+int importRegistryFromExcel(String path) {
+  try {
+    final sheets = _readXlsxSheets(File(path).readAsBytesSync());
+    String c(List<String> r, int i) => i < r.length ? r[i].trim() : '';
+    bool yes(String v) =>
+        RegExp(r'^(1|y|yes|true|نعم|اه|آه|احتياطي|spare)$', caseSensitive: false)
+            .hasMatch(v.trim());
+    final rows = <MachineRow>[];
+    final used = <String>{};
+    final ms = sheets['Machines'];
+    if (ms != null && ms.length >= 2) {
+      for (final r in ms.skip(1)) {
+        final t = _cleanTid(c(r, 1));
+        final tid = (t != null && used.add(t)) ? t : '';
+        final unit = c(r, 2);
+        final mer = c(r, 3).replaceAll(RegExp(r'\D'), '');
+        if (tid.isEmpty && unit.isEmpty && mer.isEmpty) continue;
+        rows.add(
+          MachineRow(
+            tid: tid,
+            unit: unit,
+            merchant: mer,
+            status: c(r, 4).toLowerCase() == 'off' ? 'off' : 'active',
+            spare: yes(c(r, 5)),
+            lockName: unit.isNotEmpty,
+            lockMerch: mer.isNotEmpty,
+          ),
+        );
+      }
+    } else {
+      // الشكل القديم: Terminals (Order, TID, Row, Unit_Name) + Merchant_Codes (Merchant_Code, Row)
+      final merchOfRow = <int, String>{};
+      for (final r in (sheets['Merchant_Codes'] ?? const <List<String>>[]).skip(1)) {
+        final code = c(r, 0).replaceAll(RegExp(r'\D'), '');
+        final row = int.tryParse(c(r, 1));
+        if (code.isNotEmpty && row != null) merchOfRow.putIfAbsent(row, () => code);
+      }
+      final ts = <MapEntry<int, MachineRow>>[];
+      for (final r in (sheets['Terminals'] ?? const <List<String>>[]).skip(1)) {
+        final order = int.tryParse(c(r, 0)) ?? 9999;
+        final t = _cleanTid(c(r, 1));
+        final row = int.tryParse(c(r, 2));
+        if (t == null || !used.add(t)) continue;
+        final unit = c(r, 3).isNotEmpty
+            ? c(r, 3)
+            : (row != null ? 'وحدة $row' : '');
+        final mer = row != null ? (merchOfRow[row] ?? '') : '';
+        ts.add(
+          MapEntry(
+            order,
+            MachineRow(
+              tid: t,
+              unit: unit,
+              merchant: mer,
+              lockName: unit.isNotEmpty,
+              lockMerch: mer.isNotEmpty,
+            ),
+          ),
+        );
+      }
+      ts.sort((a, b) => a.key.compareTo(b.key));
+      rows.addAll(ts.map((e) => e.value));
+    }
+    final fixes = <String, String>{};
+    for (final r in (sheets['TID_Fixes'] ?? const <List<String>>[]).skip(1)) {
+      final wrong = _cleanTid(c(r, 0));
+      final right = _cleanTid(c(r, 1));
+      if (wrong != null && right != null) fixes[wrong] = right;
+    }
+    if (rows.isEmpty) return 0;
+    registry
+      ..clear()
+      ..addAll(rows);
+    tidFix
+      ..clear()
+      ..addAll(fixes);
+    rebuildFromRegistry();
+    saveRegistry();
+    return rows.length;
+  } catch (e) {
+    _dbg('settings import error: $e');
+    return 0;
+  }
+}
+
+// تصدير السجل لملف A2R_Settings.xlsx (نسخة احتياطية تقدر تعدّلها وتستوردها تاني)
+String? exportRegistryToExcel() {
+  try {
+    final f = File(settingsPath);
+    f.parent.createSync(recursive: true);
+    final bytes = _buildSimpleXlsx({
+      'Machines': [
+        ['Order', 'TID', 'Unit_Name', 'Merchant_ID', 'Status', 'Spare'],
+        for (var i = 0; i < registry.length; i++)
+          [
+            '${i + 1}',
+            registry[i].tid,
+            registry[i].unit,
+            registry[i].merchant,
+            registry[i].status,
+            registry[i].spare ? 'yes' : '',
+          ],
+      ],
+      'TID_Fixes': [
+        ['Wrong_TID', 'Correct_TID'],
+        for (final e in tidFix.entries) [e.key, e.value],
+      ],
+      'README': [
+        ['Machines: Order = رقم الماكينة | TID = رقم الترمنل (8 أرقام) | Unit_Name = اسم الوحدة | Merchant_ID = كود التاجر (الماكينات اللي ليها نفس الكود = وحدة واحدة) | Status = active أو off | Spare = yes للاحتياطي'],
+        ['سطر من غير TID = مكان محجوز لماكينة لسه ما اشتغلتش (أول إيصال بنفس الـ Merchant ID بيملاه)'],
+        ['TID_Fixes: رقم ترمنل بيتقري غلط -> الرقم الصح'],
+      ],
+    });
+    if (bytes.isEmpty) return null;
+    f.writeAsBytesSync(bytes);
+    return f.path;
+  } catch (e) {
+    _dbg('settings export error: $e');
+    return null;
+  }
+}
+
+// ───────── الملفات الافتراضية: فولدر التطبيق + قالب الإكسيل (من الـ assets لو مش موجود) ─────────
+Future<void> prepareDefaultFiles() async {
+  try {
+    if (await Permission.manageExternalStorage.isGranted) {
+      await ensureDefaultFiles();
+      await loadRegistry(); // بعد الإذن بس، علشان ما نعتبرش السجل فاضي غلط
+    }
+  } catch (_) {}
+}
+
+Future<void> ensureDefaultFiles() async {
+  try {
+    Directory(baseDir).createSync(recursive: true);
+    final tp = File('$baseDir/template.xlsx');
+    if (!tp.existsSync()) {
+      try {
+        final d = await rootBundle.load('assets/template.xlsx');
+        tp.writeAsBytesSync(d.buffer.asUint8List());
+      } catch (_) {
+        final b = _blankTemplateBytes();
+        try {
+          tp.writeAsBytesSync(b);
+        } catch (_) {}
+      }
+    }
+  } catch (e) {
+    _dbg('default files error: $e');
+  }
+}
+
+// قالب شيت النتيجة الفاضي (عناوين بس) لو مفيش قالب مضاف للتطبيق ولا في الفولدر
+List<int> _blankTemplateBytes() => _buildSimpleXlsx({
+  'Sheet1': [
+    ['', 'الوحدة', 'عدد الماكينات', 'المبلغ', 'كاش', 'الإجمالي'],
+  ],
+});
+
+// ───────────────────── خوارزميات الاستخراج (منقولة من نسخة البايثون) ─────────────────────
 final List<RegExp> _markers = [
   RegExp(r'TERMINAL', caseSensitive: false),
   RegExp(r'GRAND|TOTALS?', caseSensitive: false),
@@ -2585,19 +4180,104 @@ List<List<OcrLine>> splitColumns(List<OcrLine> lines) {
   return [lines];
 }
 
+// v97: صورة فيها إيصالين باتش (أو أكتر) جنب بعض، بس شريط A2R اللي تحتهم (الاسم | الوحدة + التاريخ)
+// بيعدّي على العمودين فبيلزقهم في عمود واحد، فكان بيتقرا باتش واحد بس.
+// هنا بنقسم عند الفاصل الرأسي اللي أقل سطور بتعدّي عليه، والسطور المعدّية (الشريط) بتتشال من الإيصالات.
+// بيشتغل بس لو الصورة فيها علامتين باتش على الأقل (BATCH CLOSED / BATCH NO / GRAND مرتين)،
+// فصورة الإيصال الواحد عمرها ما بتدخل هنا ونتيجتها زي الأول بالظبط.
+bool _twoBatchMarks(String t) {
+  int c(String p) => RegExp(p, caseSensitive: false).allMatches(t).length;
+  return c(r'BATCH\s*C\s*L') >= 2 ||
+      c(r'BATCH\s*N\s*[O0]') >= 2 ||
+      c(r'GRAND') >= 2;
+}
+
+bool _slipSide(List<OcrLine> g, double w) {
+  if (g.length < 6) return false;
+  final gl = g.map((e) => e.left).reduce(math.min);
+  final gr = g.map((e) => e.right).reduce(math.max);
+  if (gr - gl < w * 0.12) return false;
+  final t = readingText(g);
+  return receiptScore(t) >= 3 &&
+      RegExp(r'BATCH|GRAND|SUCCESSF', caseSensitive: false).hasMatch(t) &&
+      amountsIn(t).isNotEmpty;
+}
+
+List<List<OcrLine>>? splitBridged(List<OcrLine> lines, [int depth = 0]) {
+  if (lines.length < 12) return null;
+  final minL = lines.map((e) => e.left).reduce(math.min);
+  final maxR = lines.map((e) => e.right).reduce(math.max);
+  final w = maxR - minL;
+  if (w <= 0) return null;
+  final lo = minL + w * 0.2, hi = minL + w * 0.8;
+  final xs = <double>{};
+  for (final l in lines) {
+    for (final x in [l.right + 0.5, l.left - 0.5]) {
+      if (x > lo && x < hi) xs.add(x);
+    }
+  }
+  int? bestCross;
+  var bestBal = -1;
+  double? bestX;
+  for (final x in xs) {
+    var nl = 0, nr = 0, nc = 0;
+    for (final l in lines) {
+      if (l.right <= x) {
+        nl++;
+      } else if (l.left >= x) {
+        nr++;
+      } else {
+        nc++;
+      }
+    }
+    if (nl < 6 || nr < 6) continue;
+    final bal = math.min(nl, nr);
+    if (bestCross == null || nc < bestCross || (nc == bestCross && bal > bestBal)) {
+      bestCross = nc;
+      bestBal = bal;
+      bestX = x;
+    }
+  }
+  if (bestX == null || bestCross == null) return null;
+  if (bestCross > math.max(3, (lines.length * 0.08).floor())) return null;
+  final left = [for (final l in lines) if (l.right <= bestX) l];
+  final right = [for (final l in lines) if (l.left >= bestX) l];
+  if (!_slipSide(left, w) || !_slipSide(right, w)) return null;
+  final out = <List<OcrLine>>[];
+  for (final side in [left, right]) {
+    final sub = (depth < 2 && _twoBatchMarks(readingText(side)))
+        ? splitBridged(side, depth + 1)
+        : null;
+    out.addAll(sub ?? [side]);
+  }
+  return out.length <= 4 ? out : null;
+}
+
+String _bnoShort(String? b) {
+  if (b == null) return '؟';
+  final t = b.replaceFirst(RegExp(r'^0+(?=\d)'), '');
+  return t.isEmpty ? b : t;
+}
+
 // ───────────── المبالغ ─────────────
-final RegExp _amountRe =
-    RegExp(r"(?<![\d,.])(\d{1,3}(?:,\d{3})*|\d+)[., ](\d{2})(?!\d)");
+final RegExp _amountRe = RegExp(
+  r"(?<![\d,.])(\d{1,3}(?:,\d{3})*|\d+)[., ](\d{2})(?!\d)",
+);
 final RegExp _brandRe = RegExp(
-    r"\b(VISA|MASTER(?:CARD)?|MEZZA|MEEZA|MEZA|MEZZ4|MEZZ)\b",
-    caseSensitive: false);
+  r"\b(VISA|MASTER(?:CARD)?|MEZZA|MEEZA|MEZA|MEZZ4|MEZZ)\b",
+  caseSensitive: false,
+);
 
 List<double> amountsIn(String rawText) {
   final text = rawText.replaceAllMapped(
-      RegExp(r'\bB(\d{2,3}[.,]\d{2})\b'), (m) => '8${m.group(1)}');
+    RegExp(r'\bB(\d{2,3}[.,]\d{2})\b'),
+    (m) => '8${m.group(1)}',
+  );
   final out = <double>[];
   for (final m in _amountRe.allMatches(text)) {
-    final v = double.tryParse("${m.group(1)!.replaceAll(',', '')}.${m.group(2)!}");
+    final v = double.tryParse(
+      "${m.group(1)!.replaceAll(',', '')}.${m.group(2)!}",
+    );
     if (v != null && v >= 0.5 && v <= 5000000) out.add(round2(v));
   }
   return out;
@@ -2656,6 +4336,7 @@ bool _comboHits(List<List<double>> secs, double g) {
       go(i + 1, sum + (v * 100).round());
     }
   }
+
   go(0, 0);
   return hit;
 }
@@ -2666,7 +4347,13 @@ class Parsed {
   final List<double> bvals;
   final List<List<double>> secs; // كل القراءات المختلفة لكل كارت
   final bool countsOk;
-  Parsed(this.grand, this.bsum, this.bvals, {this.secs = const [], this.countsOk = false});
+  Parsed(
+    this.grand,
+    this.bsum,
+    this.bvals, {
+    this.secs = const [],
+    this.countsOk = false,
+  });
 }
 
 Parsed parseReceipt(String txt) {
@@ -2685,8 +4372,10 @@ Parsed parseReceipt(String txt) {
       sections.add(pre.substring(bms[i].end, end));
     }
   } else {
-    final sm =
-        RegExp(r"SUCCESSFULL?Y|CLOSED", caseSensitive: false).firstMatch(pre);
+    final sm = RegExp(
+      r"SUCCESSFULL?Y|CLOSED",
+      caseSensitive: false,
+    ).firstMatch(pre);
     if (sm != null) pre = pre.substring(sm.end);
     sections.add(pre);
   }
@@ -2715,16 +4404,19 @@ List<double> candidateAmounts(List<String> texts) {
       if (g >= 0.5) grandScore[g] = (grandScore[g] ?? 0) + 1;
     }
     final b = pr.bsum;
-    if (b != null && b > 0) otherScore[round2(b)] = (otherScore[round2(b)] ?? 0) + 3;
+    if (b != null && b > 0)
+      otherScore[round2(b)] = (otherScore[round2(b)] ?? 0) + 3;
     for (final v in pr.bvals) {
       if (v >= 0.5) otherScore[v] = (otherScore[v] ?? 0) + 1;
     }
   }
   if (grandScore.isNotEmpty) {
-    final ks = grandScore.keys.toList()..sort((a, b) => grandScore[b]!.compareTo(grandScore[a]!));
+    final ks = grandScore.keys.toList()
+      ..sort((a, b) => grandScore[b]!.compareTo(grandScore[a]!));
     return ks.take(3).toList();
   }
-  final ks = otherScore.keys.toList()..sort((a, b) => otherScore[b]!.compareTo(otherScore[a]!));
+  final ks = otherScore.keys.toList()
+    ..sort((a, b) => otherScore[b]!.compareTo(otherScore[a]!));
   return ks.take(4).toList();
 }
 
@@ -2778,7 +4470,7 @@ Decision decide(List<Parsed> results) {
   }
   final strongC = [
     for (final e in gc.entries)
-      if (e.value >= 2) e.key
+      if (e.value >= 2) e.key,
   ]..sort((x, y) => gc[y]!.compareTo(gc[x]!));
   for (final g in strongC) {
     for (final r in results) {
@@ -2786,7 +4478,10 @@ Decision decide(List<Parsed> results) {
     }
   }
   if (strongC.length == 1) {
-    return Decision(strongC.first, false); // مش مؤكد، بس ده أقوى مرشح (ومش مجموع الكروت)
+    return Decision(
+      strongC.first,
+      false,
+    ); // مش مؤكد، بس ده أقوى مرشح (ومش مجموع الكروت)
   }
   // 2) فرق رقم واحد (بس لما مفيش إجمالي متكرر)
   for (final r in results) {
@@ -2807,7 +4502,8 @@ Decision decide(List<Parsed> results) {
   // 3) إجمالي مكرر
   for (final r in results) {
     final c = mostCommon(r.grand);
-    if (c != null && c.value >= 2 && r.bsum == null) return Decision(c.key, false);
+    if (c != null && c.value >= 2 && r.bsum == null)
+      return Decision(c.key, false);
   }
   // 4) تصويت
   final pool = <double>[];
@@ -2856,12 +4552,54 @@ String classifyReceipt(String text) {
   return 'other';
 }
 
+// صورة إيصالات دفع واضحة (كارت مخفي + RRN + Approved + Merchant Copy ...) ومفيهاش أي علامة باتش/ملخص/إعادة طباعة.
+// دي مش باتش ومش محتاجة مراجعة، فبتتستبعد تلقائي (حتى لو متصورة مع إيصالين أو ورقة تانية مش من البنك زي إيصال تأمين).
+// أي علامة باتش في الصورة = ما بنستبعدهاش لوحدنا وبتروح للمراجعة زي الأول.
+bool isPaymentPhoto(String text) {
+  final up = text.toUpperCase();
+  if (RegExp(
+    r'BATCH\s*CLOS|SUCCESSF|GRAND\s*TOTAL|TOTAL\s*NET|THANK\s*YOU|NBE\s*NETWORK|HOTLINE|REPRINT|SUMMARY|DUPLICATE|SETTLEMENT',
+  ).hasMatch(up)) {
+    return false;
+  }
+  final marks = <RegExp>[
+    RegExp(r'R{1,2}N\W{0,3}\d{9,}'),
+    RegExp(r'\d{4,6}\W{0,2}\*{3,}\W{0,2}\d{4}'),
+    RegExp(r'APPROVED'),
+    RegExp(r'AUTH\W{0,3}\d{6}'),
+    RegExp(r'I\s*AUTHORI[SZ]E'),
+    RegExp(r'MERCHANT\s*COPY'),
+    RegExp(r'CLESS|CHIP\s*ONLINE'),
+    RegExp(r'NO\s*PIN|PLEASE\s*SIGN'),
+  ];
+  return marks.where((r) => r.hasMatch(up)).length >= 4;
+}
+
+// v96: صورة من فولدر الواتساب بتدخل البرنامج كباتش بس لو فيها علامة بنك أكيدة. أي صورة تانية
+// (شات، فاتورة محل، إعلان فيه TOTAL و SALE ...) بتتشال خالص: مش في النتايج ولا المراجعة ولا بتتنسخ ولا بتتعد.
+// الإيصال الحقيقي اللي مقروء وحش (فيه كلمة بنك واحدة على الأقل + علامة تانية) بيفضل يدخل المراجعة زي الأول.
+bool looksLikeBankDoc(String text) {
+  final up = text.toUpperCase();
+  if (findTerminalIn([text]) != null) return true;
+  if (_hasBatchClosedText(text)) return true;
+  if (RegExp(r'REPRINT|SUMMARY|DUPLICATE|SETTLEMENT').hasMatch(up)) return true;
+  final score = receiptScore(text);
+  if (score >= 3) return true;
+  final bankWord = RegExp(
+    r'TERMINAL|NATIONAL\s*BANK|\bNBE\b|BATCH|MERCHANT|SUCCESSF',
+  ).hasMatch(up);
+  // THANK YOU / GRAND TOTAL لوحدهم بيظهروا في فواتير وإعلانات، فلازم معاهم كلمة بنك
+  return bankWord && (score >= 2 || classifyReceipt(text) == 'batch');
+}
+
 // لو GRAND TOTAL = مجموع إجماليات الكروت (حتى لو أسماء الكروت اتقرت غلط): نرجّعه مؤكد.
 double? sumClosure(List<String> texts) {
   final cnt = <double, int>{};
   for (final t in texts) {
     final tt = t
-        .split(RegExp(r'THANK\s*YOU|Hotline|App\s*Version', caseSensitive: false))
+        .split(
+          RegExp(r'THANK\s*YOU|Hotline|App\s*Version', caseSensitive: false),
+        )
         .first;
     final local = <double, int>{};
     for (final a in amountsIn(tt)) {
@@ -2871,7 +4609,8 @@ double? sumClosure(List<String> texts) {
       if (v > (cnt[k] ?? 0)) cnt[k] = v;
     });
   }
-  final c = cnt.entries.where((e) => e.value >= 2).map((e) => e.key).toList()..sort();
+  final c = cnt.entries.where((e) => e.value >= 2).map((e) => e.key).toList()
+    ..sort();
   if (c.length < 3 || c.length > 14) return null;
   for (var gi = c.length - 1; gi >= 2; gi--) {
     final g = c[gi];
@@ -2912,13 +4651,13 @@ String? batchNo(List<String> texts) {
 
 // ───────────── الماكينة / الوحدة / التاريخ ─────────────
 String? _tidLabeledRaw(String t) {
-  final m = RegExp(r"TERMINAL\s*(?:ID)?\D{0,15}?(\d[\d\s/]{6,13}\d)",
-          caseSensitive: false)
-      .firstMatch(t);
+  final m = RegExp(
+    r"TERMINAL\s*(?:ID)?\D{0,15}?(\d[\d\s/]{6,9}\d)",
+    caseSensitive: false,
+  ).firstMatch(t);
   if (m == null) return null;
   final raw = m.group(1)!.replaceAll('/', '7').replaceAll(RegExp(r'\D'), '');
-  // رقم الترمنل 8 أرقام. أي رقم أطول (زي MERCHANT ID اللي OCR أحياناً يحطه جنب TERMINAL) بنتجاهله
-  if (raw.length < 8 || raw.length > 9 || raw.startsWith('0011')) return null;
+  if (raw.length < 8) return null;
   final d = raw.substring(raw.length - 8);
   return tidFix[d] ?? d;
 }
@@ -2926,312 +4665,6 @@ String? _tidLabeledRaw(String t) {
 String? _tidLabeled(String t) {
   final d = _tidLabeledRaw(t);
   return d != null && terminals.containsKey(d) ? d : null;
-}
-
-// ───────────── تعلّم الماكينات والوحدات من الإيصالات ─────────────
-int _editDistance(String a, String b) {
-  if (a == b) return 0;
-  if (a.isEmpty) return b.length;
-  if (b.isEmpty) return a.length;
-  var prev = List<int>.generate(b.length + 1, (i) => i);
-  for (var i = 1; i <= a.length; i++) {
-    final cur = List<int>.filled(b.length + 1, 0);
-    cur[0] = i;
-    for (var j = 1; j <= b.length; j++) {
-      final cost = a[i - 1] == b[j - 1] ? 0 : 1;
-      cur[j] = math.min(math.min(cur[j - 1] + 1, prev[j] + 1), prev[j - 1] + cost);
-    }
-    prev = cur;
-  }
-  return prev[b.length];
-}
-
-String _normUnit(String s) => s.toUpperCase().replaceAll(RegExp(r'[^A-Z0-9\u0600-\u06FF]'), '');
-
-String? _cleanUnitName(String raw) {
-  final s = raw
-      .replaceAll(RegExp(r'[^A-Za-z0-9\u0600-\u06FF \-]'), ' ')
-      .replaceAll(RegExp(r'\s+'), ' ')
-      .trim();
-  final letters = RegExp(r'[A-Za-z\u0600-\u06FF]').allMatches(s).length;
-  final digits = RegExp(r'\d').allMatches(s).length;
-  if (letters < 4 || digits > letters) return null;
-  return s.length > 40 ? s.substring(0, 40).trim() : s;
-}
-
-// اسم الوحدة المكتوب على الإيصال: بعد كلمة MERCHANT NAME لو موجودة، وإلا أول سطر اسم في أعلى الإيصال
-String? extractUnitName(List<String> texts) {
-  final label = RegExp(r'MERCHANT\s*NAME\s*[:\-]?\s*(.+)', caseSensitive: false);
-  for (final t in texts) {
-    for (final l in t.split('\n')) {
-      final m = label.firstMatch(l.trim());
-      if (m != null) {
-        final n = _cleanUnitName(m.group(1)!);
-        if (n != null) return n;
-      }
-    }
-  }
-  // إيصالات NBE: اسم الوحدة بيبقى سطر بالشكل "EC <الاسم> TRF" (حتى لو OCR دمجه مع سطر تاني)
-  final ecRe = RegExp(r'\bE\s?C\s+([A-Z0-9][A-Z0-9 \-]{2,40}?)\s+TR[FE]\b');
-  final ecFound = <String>[];
-  for (final t in texts) {
-    for (final l in t.split('\n')) {
-      final m = ecRe.firstMatch(l.toUpperCase());
-      if (m != null) {
-        final n = _cleanUnitName('EC ${m.group(1)!.trim()} TRF');
-        if (n != null) ecFound.add(n);
-      }
-    }
-  }
-  final ecBest = mostCommon(ecFound)?.key;
-  if (ecBest != null) return ecBest;
-  final skip = RegExp(
-      r'NATIONAL|BANK|\bNBE\b|EGYPT|RECEIPT|CUSTOMER|COPY|MERCHANT|TERMINAL|BATCH|DATE|TIME|SALE|TOTAL|AMOUNT|VISA|MASTER|MEEZ|THANK|SUCCESS|CLOSED|CARD|APPROVAL|\bRRN\b|TRACE|VERSION|GRAND|REPORT|SETTLEMENT|\bST\b|STREET|ALEX|CAIRO|\b02F\b|INSIDE|NEXT\s*TO|\bFRON',
-      caseSensitive: false);
-  // اسم الوحدة بيبقى تحت سطر "NATIONAL BANK OF EGYPT" على طول (قبل سطر العنوان)
-  final bankLine = RegExp(r'BANK\s*OF\s*EGYPT|NATIONAL\s*BANK|^\s*NBE\s*$', caseSensitive: false);
-  for (final t in texts) {
-    final ls = t.split('\n').map((e) => e.trim()).where((e) => e.isNotEmpty).toList();
-    for (var i = 0; i < ls.length; i++) {
-      if (!bankLine.hasMatch(ls[i])) continue;
-      for (var j = i + 1; j < ls.length && j <= i + 3; j++) {
-        if (skip.hasMatch(ls[j])) continue;
-        final n = _cleanUnitName(ls[j]);
-        if (n != null) return n;
-      }
-      break;
-    }
-  }
-  for (final t in texts) {
-    var seen = 0;
-    for (final raw in t.split('\n')) {
-      final l = raw.trim();
-      if (l.isEmpty) continue;
-      if (++seen > 8) break;
-      if (skip.hasMatch(l)) continue;
-      final n = _cleanUnitName(l);
-      if (n != null) return n;
-    }
-  }
-  return null;
-}
-
-int _rowForUnitName(String name) {
-  final k = _normUnit(name);
-  for (final e in rowNames.entries) {
-    final o = _normUnit(e.value);
-    if (o == k) return e.key;
-    final mx = math.max(o.length, k.length);
-    if (mx >= 6 && _editDistance(o, k) <= (mx * 0.15).floor()) return e.key;
-  }
-  var mxRow = 1;
-  for (final r in rowNames.keys) {
-    if (r > mxRow) mxRow = r;
-  }
-  return mxRow + 1;
-}
-
-// الـ MERCHANT ID المكتوب على الإيصال (الأكتر تكراراً بين القراءات)
-// 1) الشكل المعتاد: كلمة MERCHANT ID (أو غلطات قراءتها زي 1D / MID) وبعدها الرقم، حتى لو في سطر تاني.
-//    ما بيعديش على كلمة TERMINAL / TID علشان ما ياخدش رقم الترمنل بالغلط.
-// 2) احتياطي: لو الكلمة موجودة والرقم بعيد عنها (الـ OCR لخبط ترتيب الأسطر): رقم واحد بس من 10 لـ 16 رقم في النص.
-//    لو فيه أكتر من رقم أو النص إيصال دفع (RRN / APPROVAL): مفيش تخمين، بيرجّع null ويتنبّه عليه.
-String? extractMerchantId(List<String> texts) {
-  final found = <String>[];
-  final re = RegExp(
-      r"(?:MERCH\w*\s*(?:ID|I0|1D|IO|10|NO|N0)|\bMID)\W{0,3}(?:(?!TERMINAL|TID|\d)[\s\S]){0,40}?(\d[\d\s/]{6,18}\d)",
-      caseSensitive: false);
-  for (final t in texts) {
-    for (final m in re.allMatches(t)) {
-      final d = m.group(1)!.replaceAll('/', '7').replaceAll(RegExp(r'\D'), '');
-      if (d.length >= 8 && d.length <= 16) found.add(d);
-    }
-  }
-  final best = mostCommon(found)?.key;
-  if (best != null) return best;
-  final hint = RegExp(r'MERCH|\bMID\b', caseSensitive: false);
-  final payish = RegExp(r'RRN|APPROVAL|AUTH', caseSensitive: false);
-  final lone = RegExp(r'(?<![\d*])(\d[\d ]{8,20}\d)(?![\d*])');
-  for (final t in texts) {
-    if (!hint.hasMatch(t) || payish.hasMatch(t)) continue;
-    final c = <String>{};
-    for (final m in lone.allMatches(t)) {
-      final d = m.group(1)!.replaceAll(RegExp(r'\D'), '');
-      if (d.length >= 10 && d.length <= 16) c.add(d);
-    }
-    if (c.length == 1) return c.first;
-  }
-  return null;
-}
-
-// السطور اللي فيها MERCHANT أو رقم طويل: بتتكتب في id_debug.txt لما الـ Merchant ID ما يتقراش
-String _merchSnippet(List<String> texts) {
-  final out = <String>[];
-  final re = RegExp(r'MERCH|\bMID\b|\d{10,}', caseSensitive: false);
-  for (final t in texts) {
-    for (final l in t.split('\n')) {
-      if (re.hasMatch(l)) out.add(l.trim());
-    }
-  }
-  final s = out.take(8).join(' | ');
-  return s.length > 400 ? s.substring(0, 400) : s;
-}
-
-// لو الـ MERCHANT ID ده متسجل قبل كده بنرجّع صف وحدته (تطابق كامل بس، من غير تقريب)
-int? _rowForMerchant(String mid) {
-  for (final e in merchantCodeMap.entries) {
-    if (merchantEq(e.key, mid)) return e.value;
-  }
-  return null;
-}
-
-// بتكمّل Merchant ID الناقص، وبتصوّت على الاسم (إلا لو انت قفلته). أي تعارض بيتسجل تنبيه بس، مش بيغيّر حاجة.
-void learnMerchant(String tid, List<String> texts) {
-  final m = machineByTid(tid);
-  if (m == null) return;
-  var ch = false;
-  final mid = extractMerchantId(texts);
-  if (mid == null && m.merchant.isEmpty) _dbg('NO MERCHANT $tid: ${_merchSnippet(texts)}');
-  if (mid != null) {
-    if (m.merchant.isEmpty && !m.lockMerch) {
-      m.merchant = mid;
-      if (m.flag == 'no-merchant') m.flag = '';
-      ch = true;
-    } else if (m.merchant.isNotEmpty && !merchantEq(m.merchant, mid)) {
-      final msg = 'ماكينة ${registry.indexOf(m) + 1} ($tid): الـ Merchant ID المقروء $mid مختلف عن المسجل ${m.merchant}';
-      if (!registryWarnings.contains(msg)) registryWarnings.add(msg);
-    }
-  }
-  if (!m.lockName) {
-    final nm = extractUnitName(texts);
-    if (nm != null) {
-      m.votes[nm] = (m.votes[nm] ?? 0) + 1;
-      final best = m.votes.entries.reduce((a, b) => a.value >= b.value ? a : b).key;
-      if (best != m.unit) {
-        m.unit = best;
-        ch = true;
-      }
-    }
-  }
-  if (ch) {
-    rebuildFromRegistry();
-    saveRegistry();
-  }
-}
-
-// ماكينة جديدة مكتوبة على الإيصال (Terminal ID) ومش في القايمة: بنسجّلها هي ووحدتها وبنحفظها في ملف الإعدادات
-// كل قراءات TERMINAL ID الموجودة في النص (مش أول واحدة بس)
-List<String> _tidLabeledAll(String t) {
-  final out = <String>[];
-  for (final m in RegExp(r"TERMINAL\s*(?:ID)?\D{0,15}?(\d[\d\s/]{6,13}\d)", caseSensitive: false).allMatches(t)) {
-    final raw = m.group(1)!.replaceAll('/', '7').replaceAll(RegExp(r'\D'), '');
-    if (raw.length < 8 || raw.length > 9 || raw.startsWith('0011')) continue;
-    final d = raw.substring(raw.length - 8);
-    out.add(tidFix[d] ?? d);
-  }
-  return out;
-}
-
-// أرقام الترمنل في نفس البنك بتختلف أحياناً في رقم واحد بس (50382306 / 50382308)، فمينفعش نعتبر الفرق ده غلطة قراءة.
-// نعتبره غلطة بس لو اسم الوحدة المطبوع على الإيصال هو نفس وحدة الماكينة المعروفة.
-// بيرجّع: رقم الماكينة المعروفة (نفس الماكينة)، أو '?' (مش قادر أحدد)، أو '' (ماكينة مختلفة فعلاً)
-String _nearKnown(String tid, List<String> texts) {
-  String? near;
-  for (final k in terminals.keys) {
-    if (_digitDiff(k, tid) <= 1) {
-      near = k;
-      break;
-    }
-  }
-  if (near == null) return '';
-  final nm = extractUnitName(texts);
-  if (nm == null) return '?';
-  final r = _existingRowForName(nm);
-  if (r != null && r == terminals[near]!.excelRow) return near;
-  return '';
-}
-
-final Set<String> _learnedThisRun = <String>{}; // ماكينات اتسجلت في الفحص الحالي
-
-int _digitDiff(String a, String b) {
-  if (a.length != b.length) return 99;
-  var d = 0;
-  for (var i = 0; i < a.length; i++) {
-    if (a[i] != b[i]) d++;
-  }
-  return d;
-}
-
-int? _existingRowForName(String name) {
-  final k = _normUnit(name);
-  for (final e in rowNames.entries) {
-    final o = _normUnit(e.value);
-    if (o == k) return e.key;
-    final mx = math.max(o.length, k.length);
-    if (mx >= 6 && _editDistance(o, k) <= (mx * 0.15).floor()) return e.key;
-  }
-  return null;
-}
-
-// تعلّم "حذر" من إيصالات الدفع: ماكينة جديدة بس لو رقمها اتقرا مرتين على الأقل، ووحدتها معروفة أصلاً
-// (من الباتشات أو من ملف الإعدادات)، ومش غلطة رقم واحد من ماكينة معروفة. غير كده بنسيبها من غير ما نخترع ماكينة.
-String? _discoverTerminalStrict(List<String> texts) {
-  final counts = <String, int>{};
-  for (final t in texts) {
-    for (final d in _tidLabeledAll(t)) {
-      counts[d] = (counts[d] ?? 0) + 1;
-    }
-  }
-  if (counts.isEmpty) return null;
-  final best = counts.entries.reduce((a, b) => a.value >= b.value ? a : b);
-  final tid = best.key;
-  if (terminals.containsKey(tid)) return tid;
-  final nk = _nearKnown(tid, texts);
-  if (nk == '?') return null;
-  if (nk.isNotEmpty) return nk;
-  if (best.value < 2) return null;
-  final mid = extractMerchantId(texts);
-  final uname = extractUnitName(texts);
-  final knownUnit = (mid != null && _rowForMerchant(mid) != null) ||
-      (uname != null && _existingRowForName(uname) != null);
-  if (!knownUnit && best.value < 5) return null;
-  return registerLearned(tid, uname, mid);
-}
-
-String? discoverTerminal(List<String> texts, {bool strict = false}) {
-  if (strict) return _discoverTerminalStrict(texts);
-  final counts = <String, int>{};
-  final midNow = extractMerchantId(texts);
-  bool inMerchant(String d) => midNow != null && midNow.contains(d);
-  for (final t in texts) {
-    final d = _tidLabeledRaw(t);
-    if (d != null && !inMerchant(d)) counts[d] = (counts[d] ?? 0) + 1;
-  }
-  if (counts.isEmpty) {
-    // لو الـ OCR لخبط ترتيب الأسطر: رقم من 8 أرقام واقف لوحده (مش تاريخ ولا جزء من MERCHANT ID)
-    for (final t in texts) {
-      for (final m in RegExp(r'(?<!\d)(\d{8})(?!\d)').allMatches(t)) {
-        final raw = m.group(1)!;
-        if (raw.startsWith('20') || raw.startsWith('19') || raw.startsWith('00')) continue;
-        final d = tidFix[raw] ?? raw;
-        if (!inMerchant(d)) counts[d] = (counts[d] ?? 0) + 1;
-      }
-    }
-  }
-  if (counts.isEmpty) return null;
-  // قراءتين مختلفتين بنفس القوة = مش متأكدين: الأفضل نسيبها للمراجعة بدل ما نسجّل ماكينة غلط
-  final ranked = counts.entries.toList()..sort((a, b) => b.value.compareTo(a.value));
-  if (ranked.length > 1 && ranked[0].value == ranked[1].value && !terminals.containsKey(ranked[0].key) && !terminals.containsKey(ranked[1].key)) {
-    return null;
-  }
-  var tid = ranked.first.key;
-  if (terminals.containsKey(tid)) return tid;
-  final nk = _nearKnown(tid, texts);
-  if (nk == '?') return null;
-  if (nk.isNotEmpty) return nk;
-  final name = extractUnitName(texts);
-  final mid = extractMerchantId(texts);
-  return registerLearned(tid, name, mid);
 }
 
 String? _tidLoose(String t) {
@@ -3262,13 +4695,22 @@ String? findTerminalFuzzyIn(List<String> texts, int? targetRow) {
   final pool = terminals.entries
       .where((e) => targetRow == null || e.value.excelRow == targetRow)
       .map((e) => e.key)
+      .where((k) => k.length == 8)
       .toList();
+  if (pool.isEmpty) return null;
+  // أول رقمين في أرقام الترمنل المعروفة (من السجل): بنتجاهل أي رقم تاني مالوش علاقة بيهم
+  bool nearPrefix(String c) =>
+      pool.any((t) => c[0] == t[0] || c[1] == t[1]);
   final dist = <String, int>{};
   for (final t in texts) {
     for (final run in RegExp(r"\d[\d /]{6,14}\d").allMatches(t)) {
-      final digits = run.group(0)!.replaceAll('/', '7').replaceAll(RegExp(r'\D'), '');
+      final digits = run
+          .group(0)!
+          .replaceAll('/', '7')
+          .replaceAll(RegExp(r'\D'), '');
       for (var i = 0; i + 8 <= digits.length; i++) {
         final cand = digits.substring(i, i + 8);
+        if (!nearPrefix(cand)) continue;
         for (final tid in pool) {
           var d = 0;
           for (var k = 0; k < 8; k++) {
@@ -3279,19 +4721,52 @@ String? findTerminalFuzzyIn(List<String> texts, int? targetRow) {
       }
     }
   }
-  if (dist.isEmpty) return null;
-  final best = dist.values.reduce(math.min);
-  final winners = dist.entries.where((e) => e.value == best).map((e) => e.key).toList();
-  if (best <= 1 && winners.length == 1) return winners.first;
+  if (dist.isNotEmpty) {
+    final best = dist.values.reduce(math.min);
+    final winners = dist.entries
+        .where((e) => e.value == best)
+        .map((e) => e.key)
+        .toList();
+    if (best <= 1 && winners.length == 1) return winners.first;
+  }
+  // محاولة تانية مرنة بمسافة التعديل (تتعامل مع رقم ناقص أو زيادة أو حرف شوشرة بسبب الحبر/الطيّة)
+  final dist2 = <String, int>{};
+  final re2 = RegExp(r'[\dSO][\dO][\d\s/Il|!TJ\-_.:]{4,12}\d');
+  for (final t in texts) {
+    for (final m in re2.allMatches(t)) {
+      final raw = m.group(0)!;
+      final digits = raw
+          .replaceAll(RegExp(r'[Oo]'), '0')
+          .replaceAll('S', '5')
+          .replaceAll('/', '7')
+          .replaceAll(RegExp(r'\D'), '');
+      if (digits.length < 7 || digits.length > 9) continue;
+      if (!nearPrefix(digits)) continue;
+      for (final tid in pool) {
+        final d = _editDist(digits, tid);
+        if (d < (dist2[tid] ?? 99)) dist2[tid] = d;
+      }
+    }
+  }
+  if (dist2.isEmpty) return null;
+  final best2 = dist2.values.reduce(math.min);
+  final winners2 = dist2.entries
+      .where((e) => e.value == best2)
+      .map((e) => e.key)
+      .toList();
+  if (best2 <= 1 && winners2.length == 1) return winners2.first;
   return null;
 }
 
 int? findUnitExtraIn(List<String> texts) {
   for (final t in texts) {
-    final m = RegExp(r"MERCHANT\s*(?:ID|10)\D{0,15}?(\d[\d\s/]{8,13}\d)", caseSensitive: false)
-        .firstMatch(t);
+    final m = RegExp(
+      r"MERCHANT\s*(?:ID|10)\D{0,15}?(\d[\d\s/]{8,13}\d)",
+      caseSensitive: false,
+    ).firstMatch(t);
     final cands = <String>[
-      if (m != null) m.group(1)!.replaceAll('/', '7').replaceAll(RegExp(r'\D'), ''),
+      if (m != null)
+        m.group(1)!.replaceAll('/', '7').replaceAll(RegExp(r'\D'), ''),
       t.replaceAll(RegExp(r'\D'), ''),
     ];
     for (final d in cands) {
@@ -3310,13 +4785,25 @@ int? findUnitExtraIn(List<String> texts) {
 }
 
 String? findDateIn(List<String> texts) {
-  final reg = RegExp(r"DATE\s*:?\s*(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})",
-      caseSensitive: false);
+  // الـ OCR بيغلط: 0→O ، 1→I/l ، 8→B ، 2→Z
+  final reg = RegExp(
+    r"DATE\s*:?\s*([0-9OoIl]{4})\s*[-/.]\s*([0-9OoIl]{1,2})\s*[-/.]\s*([0-9OoIlBSZ]{1,2})",
+    caseSensitive: false,
+  );
+  int? num(String s) => int.tryParse(
+    s
+        .replaceAll(RegExp(r'[Oo]'), '0')
+        .replaceAll(RegExp(r'[Il]'), '1')
+        .replaceAll('B', '8')
+        .replaceAll('S', '5')
+        .replaceAll('Z', '2'),
+  );
   for (final t in texts) {
     final m = reg.firstMatch(t);
     if (m != null) {
-      final mo = int.tryParse(m.group(2)!) ?? 0;
-      final d = int.tryParse(m.group(3)!) ?? 0;
+      final mo = num(m.group(2)!) ?? 0;
+      final d = num(m.group(3)!) ?? 0;
+      if (mo < 1 || mo > 12 || d < 1 || d > 31) continue;
       return "$d.$mo";
     }
   }
@@ -3325,7 +4812,10 @@ String? findDateIn(List<String> texts) {
 
 // عدد معاملات الباتش من إيصال الإقفال: "GRAND TOTALS / Sale (010)" (ولو اتقرا مجموع الكروت بيتطابق معاه)
 int? _txnNum(String s) {
-  final t = s.trim().replaceAll(RegExp(r'[Oo]'), '0').replaceAll(RegExp(r'[Il|]'), '1');
+  final t = s
+      .trim()
+      .replaceAll(RegExp(r'[Oo]'), '0')
+      .replaceAll(RegExp(r'[Il|]'), '1');
   return int.tryParse(t);
 }
 
@@ -3343,8 +4833,10 @@ int? batchTxnOf(List<String> texts) {
     }
     final pre = gm != null ? raw.substring(0, gm.start) : raw;
     var sum = 0, n = 0;
-    for (final m in RegExp(r'TOTAL(?!\s*NET)[^()\n]{0,12}\(\s*([0-9OoIl|]{1,5})\s*\)', caseSensitive: false)
-        .allMatches(pre)) {
+    for (final m in RegExp(
+      r'TOTAL(?!\s*NET)[^()\n]{0,12}\(\s*([0-9OoIl|]{1,5})\s*\)',
+      caseSensitive: false,
+    ).allMatches(pre)) {
       final v = _txnNum(m.group(1)!);
       if (v != null) {
         sum += v;
@@ -3356,7 +4848,8 @@ int? batchTxnOf(List<String> texts) {
   final g = mostCommon(grands)?.key;
   final s = mostCommon(sums)?.key;
   if (g != null && s != null && g != s) {
-    if (g > 0 && g < 1000) return g; // نثق في الإجمالي العام أكثر من مجموع الكروت
+    if (g > 0 && g < 1000)
+      return g; // نثق في الإجمالي العام أكثر من مجموع الكروت
   }
   return g ?? s;
 }
@@ -3373,26 +4866,71 @@ class Analysis {
   String debug = '';
   int? txn; // عدد معاملات الباتش (من إيصال الإقفال)
   List<double> cands = <double>[]; // مبالغ مقترحة من نفس الإيصال (الأرجح الأول)
-  Analysis(this.tid, this.how, this.row, this.unitName, this.val, this.ok,
-      this.batches, this.date);
+  String? multiNote; // v97: "اتجمع باتشين: 394 + 395" أو تنبيه ماكينتين مختلفتين
+  Analysis(
+    this.tid,
+    this.how,
+    this.row,
+    this.unitName,
+    this.val,
+    this.ok,
+    this.batches,
+    this.date,
+  );
 }
 
 // تحليل صورة كاملة (ممكن فيها أكتر من إيصال)
 Analysis analyzeLines(List<OcrLine> all) {
-  final pieces = splitColumns(all);
+  var pieces = splitColumns(all);
+  var bridged = false;
+  if (pieces.length == 1 && _twoBatchMarks(readingText(all))) {
+    final sb = splitBridged(all);
+    if (sb != null && sb.length > 1) {
+      pieces = sb;
+      bridged = true;
+    }
+  }
+  // v101: عمود فيه إيصالين لازقين في بعض (الفاصل بينهم ضيق: إيصال مايل أو طويل جنب إيصال تاني)
+  // كان بيتقرا كإيصال واحد ويضيع واحد منهم (إيصال طويل اتلزق في اللي جنبه واتقرا مبلغ واحد بس).
+  // أي عمود فيه علامتين باتش (BATCH CLOSED / BATCH NO / GRAND مرتين) بيتقسم بنفس طريقة v97 (splitBridged).
+  // عمود فيه إيصال واحد عمره ما بيدخل هنا، فنتيجته زي الأول بالظبط.
+  if (!bridged && pieces.length > 1) {
+    final ex = <List<OcrLine>>[];
+    var changed = false;
+    for (final pc in pieces) {
+      if (_twoBatchMarks(readingText(pc))) {
+        final sb = splitBridged(pc);
+        if (sb != null && sb.length > 1) {
+          ex.addAll(sb);
+          changed = true;
+          continue;
+        }
+      }
+      ex.add(pc);
+    }
+    if (changed && ex.length <= 4) {
+      pieces = ex;
+      bridged = true;
+    }
+  }
   final multi = pieces.length > 1;
   final allTexts = <String>[];
   final batches = <double>[];
   final txns = <int?>[];
+  final bnos = <String?>[];
+  final ptids = <String?>[];
   var allOk = true;
   final seen = <String>{};
+  final seenB = <String, double>{};
 
   final dbg = StringBuffer('pieces=${pieces.length}\n');
   for (final pc in pieces) {
     final r = ocrPiece(pc);
     final pr = parseReceipt(r.texts[0]);
-    dbg.writeln('--- receipt ---\n${r.texts[0]}>> cards=${pr.bvals} sum=${pr.bsum} '
-        'grand=${pr.grand} => ${r.val} ok=${r.ok}');
+    dbg.writeln(
+      '--- receipt ---\n${r.texts[0]}>> cards=${pr.bvals} sum=${pr.bsum} '
+      'grand=${pr.grand} => ${r.val} ok=${r.ok}',
+    );
     allTexts.addAll(r.texts);
     if (r.val <= 0) {
       allOk = false;
@@ -3401,16 +4939,37 @@ Analysis analyzeLines(List<OcrLine> all) {
     final b = batchNo(r.texts);
     final key = '$b|${r.val}';
     if (b != null && seen.contains(key)) continue; // نفس الباتش اتصور مرتين
+    final pt = multi ? findTerminalIn(r.texts) : null;
+    if (multi && b != null) {
+      // v97: نفس رقم الباتش لنفس الماكينة بمبلغ مختلف = نفس الإيصال اتقرا مرتين، منجمعهوش
+      final bk = '$pt|$b';
+      final prev = seenB[bk];
+      if (prev != null) {
+        if ((prev - r.val).abs() >= 0.005) allOk = false;
+        continue;
+      }
+      seenB[bk] = r.val;
+    }
     seen.add(key);
     batches.add(r.val);
     txns.add(batchTxnOf(r.texts));
+    bnos.add(b);
+    ptids.add(pt);
     allOk = allOk && r.ok;
+  }
+  if (bridged) {
+    // سطور الشريط اللي اتشالت من الإيصالات: بتفضل للتاريخ/الوحدة بس
+    final used = <OcrLine>{for (final pc in pieces) ...pc};
+    final rest = [for (final l in all) if (!used.contains(l)) l];
+    if (rest.isNotEmpty) allTexts.add(readingText(rest));
   }
   var total = round2(batches.fold(0.0, (a, b) => a + b));
   var ok = allOk && batches.isNotEmpty;
+  final distinctB = {for (final b in bnos) if (b != null) b}.length >= 2;
 
   // شبكة أمان: لو التقسيم مش مؤكد جرّب الصورة كلها
-  if (multi && !ok) {
+  // (v97: إلا لو الصورة فيها باتشات مختلفة فعلاً: الصورة كلها بتقرا باتش واحد بس وبتضيّع التاني)
+  if (multi && !ok && !bridged && !distinctB) {
     final r = ocrPiece(all);
     allTexts.addAll(r.texts);
     if (r.val > 0 && (r.ok || batches.isEmpty)) {
@@ -3422,6 +4981,10 @@ Analysis analyzeLines(List<OcrLine> all) {
       txns
         ..clear()
         ..add(batchTxnOf(r.texts));
+      bnos
+        ..clear()
+        ..add(batchNo(r.texts));
+      ptids.clear();
     }
   }
 
@@ -3431,17 +4994,15 @@ Analysis analyzeLines(List<OcrLine> all) {
   int? row;
   String? name;
   if (tid == null) {
-    // الأول: رقم ترمنل مقروء بوضوح ومش معروف = ماكينة جديدة (التقريب بيلخبط ماكينات أرقامها قريبة)
-    final known0 = terminals.length;
-    tid = discoverTerminal(allTexts);
-    if (tid != null) how = terminals.length > known0 ? 'new-terminal' : 'fuzzy';
+    final u0 = findUnitExtraIn(allTexts);
+    tid = findTerminalFuzzyIn(allTexts, u0);
+    how = 'fuzzy';
     if (tid == null) {
-      final u0 = findUnitExtraIn(allTexts);
-      tid = findTerminalFuzzyIn(allTexts, u0);
-      how = 'fuzzy';
+      tid = discoverTerminal(allTexts); // ماكينة جديدة: بتتسجل في السجل
+      if (tid != null) how = 'new-terminal';
     }
   }
-  if (tid != null) learnMerchant(tid, allTexts);
+  if (tid != null) learnMerchant(tidAlias[tid] ?? tid, allTexts);
   if (tid != null) {
     tid = tidAlias[tid] ?? tid;
     final info = terminals[tid]!;
@@ -3456,10 +5017,40 @@ Analysis analyzeLines(List<OcrLine> all) {
       how = 'name/merchant';
     }
   }
+  String? multiNote;
+  final tidSet = {for (final t in ptids) if (t != null) t};
+  if (tidSet.length >= 2) {
+    // v97: باتشين لماكينتين مختلفتين في صورة واحدة: منجمعش، بناخد اللي للماكينة الأساسية بس ونراجع
+    final keep = <int>[
+      for (var i = 0; i < batches.length; i++)
+        if (ptids[i] == null || ptids[i] == tid) i,
+    ];
+    if (keep.isNotEmpty && keep.length < batches.length) {
+      final kb = [for (final i in keep) batches[i]];
+      final kt = [for (final i in keep) txns[i]];
+      batches
+        ..clear()
+        ..addAll(kb);
+      txns
+        ..clear()
+        ..addAll(kt);
+      total = round2(batches.fold(0.0, (a, b) => a + b));
+    }
+    ok = false;
+    multiNote =
+        'الصورة فيها باتشين لماكينتين مختلفتين (${tidSet.join(' و ')}) — راجع';
+  } else if (batches.length >= 2 && bnos.length == batches.length) {
+    final n = batches.length;
+    multiNote =
+        'اتجمع ${n == 2 ? 'باتشين' : '$n باتشات'}: ${bnos.map(_bnoShort).join(' + ')}';
+  }
   final result = Analysis(tid, how, row, name, total, ok, batches, date);
-  result.debug = dbg.toString();
+  result.multiNote = multiNote;
+  result.debug = (bridged ? 'split=bridged\n' : '') + dbg.toString();
   result.cands = candidateAmounts(allTexts);
-  result.txn = (txns.isNotEmpty && txns.every((e) => e != null)) ? txns.fold<int>(0, (a, e) => a + e!) : null;
+  result.txn = (txns.isNotEmpty && txns.every((e) => e != null))
+      ? txns.fold<int>(0, (a, e) => a + e!)
+      : null;
   return result;
 }
 
@@ -3467,6 +5058,30 @@ double round2(double val) => double.parse(val.toStringAsFixed(2));
 
 // دمج القراءة التانية (الصورة المحسّنة) في القراءة الأولى.
 // بترجع قيمة المبلغ التانية لو متعارضة مع الأولى (علشان تتراجع)، وإلا null.
+// BATCH CLOSED: الشكل الأصلي + أخطاء OCR الشائعة (CL0SED / BATCHCLOSED / BATCH CL OSED / B4TCH ...)
+final RegExp _kBatchClosedStrict = RegExp(r'BATCH\s*CLOS', caseSensitive: false);
+final RegExp _kBatchClosedLoose = RegExp(
+  r'B\s?[A4]\s?T\s?C\s?H\s*C\s?[L1I|]\s?[O0Q]\s?[S5]',
+  caseSensitive: false,
+);
+bool _hasBatchClosedStrict(String t) =>
+    _kBatchClosedStrict.hasMatch(t.toUpperCase());
+bool _hasBatchClosedText(String t) {
+  final u = t.toUpperCase();
+  return _kBatchClosedStrict.hasMatch(u) || _kBatchClosedLoose.hasMatch(u);
+}
+
+// القراءة التانية لازمة؟ نفس الشروط القديمة بالظبط، والفرق الوحيد: لو BATCH CLOSED اتقرت بحروف غلط بسيطة
+// بنعتبرها موجودة - بس بشرط إن التاريخ ورقم العمليات اتقروا (علشان القراءة التانية كانت بتكمّلهم)
+bool _needSecondRead(Analysis a, String text, bool hasReprint) {
+  if (!a.ok || a.tid == null || a.row == null || a.val <= 0 || hasReprint) {
+    return true;
+  }
+  if (_hasBatchClosedStrict(text)) return false;
+  if (!_hasBatchClosedText(text)) return true;
+  return a.date == null || a.txn == null;
+}
+
 double? mergeSecondRead(Analysis a, Analysis b) {
   a.cands = mergeCands(a.cands, b.cands);
   if (a.tid == null && b.tid != null) {
@@ -3482,9 +5097,12 @@ double? mergeSecondRead(Analysis a, Analysis b) {
   a.date ??= b.date;
   a.txn ??= b.txn;
   if (b.val <= 0) return null;
+  // قراءة مقطوعة (مثل 49.95 بدل 49995.99): فرق أكبر من 5 أضعاف = مش قراءة حقيقية
+  if (a.val > 0 && (b.val < a.val / 5 || b.val > a.val * 5)) return null;
   if (a.val <= 0) {
     a.val = b.val;
     a.ok = b.ok;
+    a.multiNote = b.multiNote;
     a.batches = [...b.batches];
     a.txn = b.txn ?? a.txn;
     return null;
@@ -3494,6 +5112,7 @@ double? mergeSecondRead(Analysis a, Analysis b) {
     // الأولى مش مؤكدة والتانية مؤكدة بمجموع الكروت -> نعتمد التانية
     a.val = b.val;
     a.ok = true;
+    a.multiNote = b.multiNote;
     a.batches = [...b.batches];
     a.txn = b.txn ?? a.txn;
     return null;
@@ -3523,11 +5142,10 @@ Future<List<File>> extractPdfPages(File pdf) async {
 
 // ───────────────────── مسارات المجلدات ─────────────────────
 const String root = '/storage/emulated/0';
-final String baseDir = '$root/A2R-POS-Public';
+final String baseDir = '$root/A2R-POS-Public'; // فولدر منفصل عن A2R POS (all)
 final String rawImagesDir = '$baseDir/raw_images';
-String outputDir = '$baseDir'; // ممكن المستخدم يغيّره من الشاشة
-final String defaultOutputDir = '$baseDir';
-final String settingsPath = '$baseDir/A2R_Settings.xlsx';
+String outputDir = '$baseDir/output'; // ممكن المستخدم يغيّره من الشاشة
+final String defaultOutputDir = '$baseDir/output';
 final String tmpDir = '$baseDir/.tmp';
 // مجلد مؤقت خاص بإيصالات الدفع: تاب التقفيل بيمسح tmpDir في آخر فحصه وكان بيمسح ملفات العد وهي شغالة
 final String mTmpDir = '$baseDir/.tmp_m';
@@ -3536,6 +5154,7 @@ void _ensureMTmp() {
     Directory(mTmpDir).createSync(recursive: true);
   } catch (_) {}
 }
+
 final String cfgPath = '$baseDir/.app_cfg.json';
 
 String baseName(String path) => path.split('/').last;
@@ -3560,8 +5179,12 @@ List<Directory> findWhatsAppImageDirs() {
     }
   }
 
-  checkAndAdd('$root/Android/media/com.whatsapp/WhatsApp/accounts/1003/Media/WhatsApp Images');
-  checkAndAdd('$root/Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Images');
+  checkAndAdd(
+    '$root/Android/media/com.whatsapp/WhatsApp/accounts/1003/Media/WhatsApp Images',
+  );
+  checkAndAdd(
+    '$root/Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Images',
+  );
   checkAndAdd('$root/WhatsApp/Media/WhatsApp Images');
 
   final mediaDir = Directory('$root/Android/media');
@@ -3594,7 +5217,8 @@ DateTime fileDate(File f) {
   if (m != null) {
     final s = m.group(1)!;
     final d = DateTime.tryParse(
-        '${s.substring(0, 4)}-${s.substring(4, 6)}-${s.substring(6, 8)}');
+      '${s.substring(0, 4)}-${s.substring(4, 6)}-${s.substring(6, 8)}',
+    );
     if (d != null) return d;
   }
   return f.lastModifiedSync();
@@ -3602,7 +5226,9 @@ DateTime fileDate(File f) {
 
 Map<String, dynamic> _readCfg() {
   try {
-    return Map<String, dynamic>.from(jsonDecode(File(cfgPath).readAsStringSync()) as Map);
+    return Map<String, dynamic>.from(
+      jsonDecode(File(cfgPath).readAsStringSync()) as Map,
+    );
   } catch (_) {
     return <String, dynamic>{};
   }
@@ -3639,8 +5265,8 @@ bool _fixImage(String src, String dst, int deg) {
   // تسريع: لو مفيش تدوير مطلوب والـ EXIF طبيعي، بننسخ الملف من غير ما نفك الصورة كلها (أسرع بكتير)
   if (deg == 0) {
     try {
-      final exif0 = img.decodeJpgExif(bytes);
-      final o = exif0?.imageIfd.orientation ?? 1;
+      final ex = img.decodeJpgExif(bytes);
+      final o = ex?.imageIfd.orientation ?? 1;
       if (o == 1) {
         if (src != dst) File(src).copySync(dst);
         return false;
@@ -3674,10 +5300,17 @@ void _enhanceImage(String src, String dst) {
   im = img.grayscale(im);
   im = img.adjustColor(im, contrast: 1.6);
   if (im.width < 1800) {
-    im = img.copyResize(im,
-        width: (im.width * 1.6).round(), interpolation: img.Interpolation.cubic);
+    im = img.copyResize(
+      im,
+      width: (im.width * 1.6).round(),
+      interpolation: img.Interpolation.cubic,
+    );
   } else if (im.width > 2600) {
-    im = img.copyResize(im, width: 2200, interpolation: img.Interpolation.linear);
+    im = img.copyResize(
+      im,
+      width: 2200,
+      interpolation: img.Interpolation.linear,
+    );
   }
   File(dst).writeAsBytesSync(img.encodeJpg(im, quality: 95));
 }
@@ -3691,11 +5324,8 @@ void _redRemove(String src, String dst) {
   for (var y = 0; y < im.height; y++) {
     for (var x = 0; x < im.width; x++) {
       final px = im.getPixel(x, y);
-      final r = px.r.toInt();
-      final g = px.g.toInt();
-      final b = px.b.toInt();
-      // لو البكسل مش أحمر (أخضر/أزرق قريبين من الأحمر) نخليه رمادي عادي، غير كده نستخدم الأحمر
-      final v = (r - g > 40 && r - b > 40) ? 255 : ((r + g + b) ~/ 3);
+      // نفس معادلة النسخة الأصلية (Kotlin ColorMatrix) اللي شغالة في العادي: القناة الحمرا لوحدها
+      final v = px.r.toInt();
       out.setPixelRgb(x, y, v, v, v);
     }
   }
@@ -3708,7 +5338,11 @@ int? _rectCountPage(String src) {
   try {
     var im = img.decodeImage(File(src).readAsBytesSync());
     if (im == null) return null;
-    im = img.copyResize(im, width: 700, interpolation: img.Interpolation.average);
+    im = img.copyResize(
+      im,
+      width: 700,
+      interpolation: img.Interpolation.average,
+    );
     final W = im.width, H = im.height;
     final mask = List<Uint8List>.generate(H, (_) => Uint8List(W));
     var on = 0;
@@ -3716,7 +5350,8 @@ int? _rectCountPage(String src) {
       for (var x = 0; x < W; x++) {
         final px = im.getPixel(x, y);
         final r = px.r.toInt(), g = px.g.toInt(), b = px.b.toInt();
-        final mx = math.max(r, math.max(g, b)), mn = math.min(r, math.min(g, b));
+        final mx = math.max(r, math.max(g, b)),
+            mn = math.min(r, math.min(g, b));
         if ((r + g + b) / 3 > 165 && mx - mn < 45) {
           mask[y][x] = 1;
           on++;
@@ -3787,11 +5422,52 @@ int? _rectCountPage(String src) {
 Future<bool> fixImageAsync(String src, String dst, int deg) =>
     Isolate.run(() => _fixImage(src, dst, deg));
 
-Future<void> redRemoveAsync(String src, String dst) => Isolate.run(() => _redRemove(src, dst));
-Future<int?> rectCountAsync(String src) => Isolate.run(() => _rectCountPage(src));
+Future<void> redRemoveAsync(String src, String dst) async {
+  try {
+    final ok = await _chan.invokeMethod<bool>('nativeRedRemove', {
+      'src': src,
+      'dst': dst,
+    });
+    if (ok == true) return;
+  } catch (_) {}
+  await Isolate.run(() => _redRemove(src, dst));
+}
 
-Future<void> enhanceImageAsync(String src, String dst) =>
-    Isolate.run(() => _enhanceImage(src, dst));
+// التصغير لعرض 700 بيتعمل في Kotlin (نفس حساب Dart بالظبط، والناتج PNG من غير فقد) فـ Dart بيقرا صورة صغيرة بس.
+// لو الأصلية فشلت (أو الصورة متلفّة EXIF) بنرجع لطريقة Dart القديمة كاملة.
+Future<int?> rectCountAsync(String src) async {
+  final prep = '$src.r700.png';
+  try {
+    final ok = await _chan.invokeMethod<bool>('nativeRectPrep', {
+      'src': src,
+      'dst': prep,
+    });
+    if (ok == true && File(prep).existsSync()) {
+      final v = await Isolate.run(() => _rectCountPage(prep));
+      try {
+        File(prep).deleteSync();
+      } catch (_) {}
+      return v;
+    }
+  } catch (_) {}
+  try {
+    File(prep).deleteSync();
+  } catch (_) {}
+  return Isolate.run(() => _rectCountPage(src));
+}
+
+// النسخة الأصلية (Kotlin) بقت بتلفّ صور الكاميرا حسب الـ EXIF بنفسها، فبتشتغل على كل الصور.
+// Dart (أبطأ) بقى احتياطي بس لو الأصلية فشلت.
+Future<void> enhanceImageAsync(String src, String dst) async {
+  try {
+    final ok = await _chan.invokeMethod<bool>('nativeEnhance', {
+      'src': src,
+      'dst': dst,
+    });
+    if (ok == true) return;
+  } catch (_) {}
+  await Isolate.run(() => _enhanceImage(src, dst));
+}
 
 // ───────────────── سكانر الباتش: قص الإيصال من الصورة + تعديل المنظور + تحسين (زي كام سكانر) ─────────────────
 // الفكرة: الورقة البيضا (الباتش) أفتح من الخلفية (ترابيزة/إيد/أرضية). بنفصل الورقة بحدّ Otsu،
@@ -3859,7 +5535,9 @@ List<double>? _fitLine(List<double?> qs, List<double> ps, int skip) {
     }
     m = (n * spq - sp * sq) / d;
     k = (sq - m * sp) / n;
-    final res = <double>[for (var i = 0; i < n; i++) (qq[i] - (m * pp[i] + k)).abs()]..sort();
+    final res = <double>[
+      for (var i = 0; i < n; i++) (qq[i] - (m * pp[i] + k)).abs(),
+    ]..sort();
     final lim = math.max(1.5, 2.5 * res[res.length ~/ 2]);
     final np = <double>[];
     final nq = <double>[];
@@ -3877,7 +5555,13 @@ List<double>? _fitLine(List<double?> qs, List<double> ps, int skip) {
 }
 
 // أركان الورقة [tlx,tly,trx,try,blx,bly,brx,bry] بإحداثيات الصورة الصغيرة
-List<double>? _quadOfComponent(List<int> pts, Int32List lab, int cid, int sw, int sh) {
+List<double>? _quadOfComponent(
+  List<int> pts,
+  Int32List lab,
+  int cid,
+  int sw,
+  int sh,
+) {
   final bx = <double>[];
   final by = <double>[];
   for (final idx in pts) {
@@ -3966,12 +5650,16 @@ List<double>? _quadOfComponent(List<int> pts, Int32List lab, int cid, int sw, in
       hiP[b] = p;
     }
   }
-  final lowFit = _fitLine(lo, loP, 2) ?? <double>[0.0, vertical ? xr[0] : yr[0]];
-  final highFit = _fitLine(hi, hiP, 2) ?? <double>[0.0, vertical ? xr[1] : yr[1]];
+  final lowFit =
+      _fitLine(lo, loP, 2) ?? <double>[0.0, vertical ? xr[0] : yr[0]];
+  final highFit =
+      _fitLine(hi, hiP, 2) ?? <double>[0.0, vertical ? xr[1] : yr[1]];
   double qLow(double p) => lowFit[0] * p + lowFit[1];
   double qHigh(double p) => highFit[0] * p + highFit[1];
-  List<double> toImg(double a, double b) =>
-      <double>[a * ex[0] + b * ey[0], a * ex[1] + b * ey[1]];
+  List<double> toImg(double a, double b) => <double>[
+    a * ex[0] + b * ey[0],
+    a * ex[1] + b * ey[1],
+  ];
   final List<double> tl, tr, bl, br;
   if (vertical) {
     tl = toImg(qLow(l0), l0);
@@ -4005,37 +5693,53 @@ double _dist(double x1, double y1, double x2, double y2) =>
 // بيرجّع أركان كل باتش في الصورة (بإحداثيات الصورة الأصلية). فاضي = مش عارف يلاقي ورقة.
 // mode 0: الكشف الأصلي (سطوع Otsu). mode 1: احتياطي بالتشبّع (الورقة رمادي/أبيض والترابيزة/الإيد ملوّنة).
 // mode 2: احتياطي لو الخلفية فاتحة: Otsu تاني على البكسلات الفاتحة بس (الورقة أفتح من الترابيزة الفاتحة).
-List<List<double>> _detectReceipts(img.Image im, {int mode = 0}) {
+List<List<double>> _detectReceipts(
+  img.Image im, {
+  int mode = 0,
+  bool allowFull = true,
+}) {
   final w = im.width, h = im.height;
   final s = 480.0 / math.max(w, h);
   final sw = math.max(16, (w * s).round());
   final sh = math.max(16, (h * s).round());
-  final small = img.copyResize(im, width: sw, height: sh, interpolation: img.Interpolation.linear);
+  final small = img.copyResize(
+    im,
+    width: sw,
+    height: sh,
+    interpolation: img.Interpolation.linear,
+  );
   final total = sw * sh;
   final lum = Uint8List(total);
   final hist = List<int>.filled(256, 0);
   for (var y = 0; y < sh; y++) {
     for (var x = 0; x < sw; x++) {
       final p = small.getPixel(x, y);
-      final l = _ci(((p.r * 299 + p.g * 587 + p.b * 114) ~/ 1000).toInt(), 0, 255);
+      final l = _ci(
+        ((p.r * 299 + p.g * 587 + p.b * 114) ~/ 1000).toInt(),
+        0,
+        255,
+      );
       lum[y * sw + x] = l;
       hist[l]++;
     }
   }
   var th = _otsu(hist, total);
-  if (mode == 2) {
-    final h2 = List<int>.filled(256, 0);
-    var t2 = 0;
-    for (var i = 0; i < total; i++) {
-      if (lum[i] > th) {
-        h2[lum[i]]++;
-        t2++;
+  if (mode == 2 || mode == 3) {
+    // الورقة أفتح من الترابيزة الفاتحة: Otsu تاني (ولو mode 3 تالت) على البكسلات الفاتحة بس
+    for (var lvl = 0; lvl < (mode == 3 ? 2 : 1); lvl++) {
+      final h2 = List<int>.filled(256, 0);
+      var t2 = 0;
+      for (var i = 0; i < total; i++) {
+        if (lum[i] > th) {
+          h2[lum[i]]++;
+          t2++;
+        }
       }
+      if (t2 < total * 0.05) return [];
+      final th2 = _otsu(h2, t2);
+      if (th2 - th < 8) return [];
+      th = th2;
     }
-    if (t2 < total * 0.05) return [];
-    final th2 = _otsu(h2, t2);
-    if (th2 - th < 12) return [];
-    th = th2;
   } else if (mode == 1) {
     final sat = Uint8List(total);
     final sh2 = List<int>.filled(256, 0);
@@ -4043,7 +5747,8 @@ List<List<double>> _detectReceipts(img.Image im, {int mode = 0}) {
       for (var x = 0; x < sw; x++) {
         final p = small.getPixel(x, y);
         final r = p.r.toInt(), g = p.g.toInt(), b = p.b.toInt();
-        final mx = math.max(r, math.max(g, b)), mn = math.min(r, math.min(g, b));
+        final mx = math.max(r, math.max(g, b)),
+            mn = math.min(r, math.min(g, b));
         final sv = mx == 0 ? 0 : _ci(((mx - mn) * 255 / mx).round(), 0, 255);
         sat[y * sw + x] = sv;
         sh2[sv]++;
@@ -4096,10 +5801,19 @@ List<List<double>> _detectReceipts(img.Image im, {int mode = 0}) {
   final mainSize = comps[order.first].length;
   if (mainSize < total * 0.04) return [];
   if (mainSize > total * 0.9) {
-    if (mode != 0) return [];
+    if (mode != 0 || !allowFull) return [];
     // الصورة كلها ورقة (سكرين/اسكانر جاهز): بس نحسّنها
     return [
-      [0.0, 0.0, w.toDouble(), 0.0, 0.0, h.toDouble(), w.toDouble(), h.toDouble()]
+      [
+        0.0,
+        0.0,
+        w.toDouble(),
+        0.0,
+        0.0,
+        h.toDouble(),
+        w.toDouble(),
+        h.toDouble(),
+      ],
     ];
   }
   final out = <List<double>>[];
@@ -4115,19 +5829,125 @@ List<List<double>> _detectReceipts(img.Image im, {int mode = 0}) {
   }
   // لو في أكتر من باتش في الصورة: رتّبهم شمال ليمين (أو فوق لتحت لو فوق بعض)
   out.sort((a, b) {
-    final acx = (a[0] + a[2] + a[4] + a[6]) / 4, bcx = (b[0] + b[2] + b[4] + b[6]) / 4;
-    final acy = (a[1] + a[3] + a[5] + a[7]) / 4, bcy = (b[1] + b[3] + b[5] + b[7]) / 4;
-    final aw = _dist(a[0], a[1], a[2], a[3]), bw = _dist(b[0], b[1], b[2], b[3]);
+    final acx = (a[0] + a[2] + a[4] + a[6]) / 4,
+        bcx = (b[0] + b[2] + b[4] + b[6]) / 4;
+    final acy = (a[1] + a[3] + a[5] + a[7]) / 4,
+        bcy = (b[1] + b[3] + b[5] + b[7]) / 4;
+    final aw = _dist(a[0], a[1], a[2], a[3]),
+        bw = _dist(b[0], b[1], b[2], b[3]);
     if ((acx - bcx).abs() > math.min(aw, bw) * 0.5) return acx.compareTo(bcx);
     return acy.compareTo(bcy);
   });
   return out;
 }
 
+// Crop safety v9: only geometry checks, no extra image pass or OCR.
+const int kCropVersion = 9;
+const List<double> kFullQuad = [0, 0, 1, 0, 0, 1, 1, 1];
+bool safeCropQuad(
+  List<double> q,
+  double w,
+  double h, {
+  bool automatic = false,
+}) {
+  if (q.length != 8 || w <= 0 || h <= 0) return false;
+  for (var i = 0; i < 8; i++) {
+    if (!q[i].isFinite || q[i] < 0 || q[i] > (i.isEven ? w : h)) return false;
+  }
+  final ids = [0, 1, 3, 2];
+  double? sign;
+  for (var j = 0; j < 4; j++) {
+    final a = ids[j] * 2, b = ids[(j + 1) % 4] * 2, c = ids[(j + 2) % 4] * 2;
+    final cross =
+        (q[b] - q[a]) * (q[c + 1] - q[b + 1]) -
+        (q[b + 1] - q[a + 1]) * (q[c] - q[b]);
+    if (cross.abs() < 0.000001 || (sign != null && sign * cross <= 0))
+      return false;
+    sign = cross;
+  }
+  if (_quadArea(q) < w * h * 0.001) return false;
+  if (automatic) {
+    final top = _dist(q[0], q[1], q[2], q[3]),
+        bottom = _dist(q[4], q[5], q[6], q[7]);
+    if (math.min(top, bottom) <= 0 ||
+        math.max(top, bottom) / math.min(top, bottom) > 1.8)
+      return false;
+    // A long full-frame receipt must not turn into only its bright upper patch.
+    final xs = [q[0], q[2], q[4], q[6]], ys = [q[1], q[3], q[5], q[7]];
+    if (h / w > 2.5 && (ys.reduce(math.max) - ys.reduce(math.min)) < h * .92)
+      return false;
+    if (w / h > 2.5 && (xs.reduce(math.max) - xs.reduce(math.min)) < w * .92)
+      return false;
+  }
+  return true;
+}
+
+// ثقة التحديد (0..1): الإيصال مستطيل طويل وضيق ومش هو الصورة كلها ولا حتة صغيرة
+double _quadScore(List<double> q, int iw, int ih) {
+  final wq =
+      (_dist(q[0], q[1], q[2], q[3]) + _dist(q[4], q[5], q[6], q[7])) / 2;
+  final hq =
+      (_dist(q[0], q[1], q[4], q[5]) + _dist(q[2], q[3], q[6], q[7])) / 2;
+  if (wq <= 0 || hq <= 0) return 0.0;
+  final ratio = math.max(wq, hq) / math.min(wq, hq);
+  final frac = _quadArea(q) / (iw * ih);
+  final rs = ((ratio - 1.3) / 0.9).clamp(0.0, 1.0).toDouble();
+  final ars = frac > 0.92
+      ? 0.0
+      : (frac < 0.03 ? 0.0 : (frac < 0.08 ? (frac - 0.03) / 0.05 : 1.0));
+  return 0.55 * rs + 0.45 * ars;
+}
+
+class _Det {
+  final List<List<double>> quads;
+  final double conf;
+  const _Det(this.quads, this.conf);
+}
+
+// بيجرّب طرق الكشف بالترتيب: أول نتيجة واثقة بيقف عندها (مفيش وقت زيادة)، ولو مفيش بيختار الأعلى ثقة
+_Det _detectBest(img.Image im) {
+  var best = <List<double>>[];
+  var bs = -1.0;
+  for (var k = 0; k < 5; k++) {
+    List<List<double>> qd;
+    try {
+      qd = k == 0
+          ? _detectReceipts(im, allowFull: false)
+          : (k == 4 ? _detectReceipts(im) : _detectReceipts(im, mode: k));
+    } catch (_) {
+      continue;
+    }
+    if (qd.isEmpty) continue;
+    if (qd.any(
+      (q) => !safeCropQuad(
+        q,
+        im.width.toDouble(),
+        im.height.toDouble(),
+        automatic: true,
+      ),
+    )) {
+      return const _Det([], 0); // fail closed immediately, no slower retries
+    }
+    var sc = 0.0;
+    for (final q in qd) {
+      sc += _quadScore(q, im.width, im.height);
+    }
+    sc /= qd.length;
+    if (sc >= 0.55) return _Det(qd, sc);
+    if (sc > bs) {
+      bs = sc;
+      best = qd;
+    }
+  }
+  return _Det(best, best.isEmpty ? 0.0 : bs);
+}
+
 // بيفرد الورقة (تعديل منظور) ويحسّنها: يشيل الظلال، يبيّض الخلفية، يغمّق الكتابة
 img.Image? _warpAndEnhance(img.Image im, List<double> q) {
-  final wq = (_dist(q[0], q[1], q[2], q[3]) + _dist(q[4], q[5], q[6], q[7])) / 2;
-  final hq = (_dist(q[0], q[1], q[4], q[5]) + _dist(q[2], q[3], q[6], q[7])) / 2;
+  final wq =
+      (_dist(q[0], q[1], q[2], q[3]) + _dist(q[4], q[5], q[6], q[7])) / 2;
+  final hq =
+      (_dist(q[0], q[1], q[4], q[5]) + _dist(q[2], q[3], q[6], q[7])) / 2;
   if (wq < 40 || hq < 40) return null;
   final k = math.min(1.0, 2200.0 / math.max(wq, hq));
   final wo = math.max(8, (wq * k).round());
@@ -4143,10 +5963,12 @@ img.Image? _warpAndEnhance(img.Image im, List<double> q) {
   final cw = cx1 - cx0, ch = cy1 - cy0;
   var crop = img.copyCrop(im, x: cx0, y: cy0, width: cw, height: ch);
   if (k < 1.0) {
-    crop = img.copyResize(crop,
-        width: math.max(4, (cw * k).round()),
-        height: math.max(4, (ch * k).round()),
-        interpolation: img.Interpolation.linear);
+    crop = img.copyResize(
+      crop,
+      width: math.max(4, (cw * k).round()),
+      height: math.max(4, (ch * k).round()),
+      interpolation: img.Interpolation.linear,
+    );
   }
   final gw = crop.width, gh = crop.height;
   final sx = gw / cw, sy = gh / ch;
@@ -4154,7 +5976,11 @@ img.Image? _warpAndEnhance(img.Image im, List<double> q) {
   for (var y = 0; y < gh; y++) {
     for (var x = 0; x < gw; x++) {
       final p = crop.getPixel(x, y);
-      g[y * gw + x] = _ci(((p.r * 299 + p.g * 587 + p.b * 114) ~/ 1000).toInt(), 0, 255);
+      g[y * gw + x] = _ci(
+        ((p.r * 299 + p.g * 587 + p.b * 114) ~/ 1000).toInt(),
+        0,
+        255,
+      );
     }
   }
   final tlx = (q[0] - cx0) * sx, tly = (q[1] - cy0) * sy;
@@ -4163,14 +5989,16 @@ img.Image? _warpAndEnhance(img.Image im, List<double> q) {
   final brx = (q[6] - cx0) * sx, bry = (q[7] - cy0) * sy;
 
   // فرد المنظور (استيفاء ثنائي بين الأركان الأربعة)
-  const inset = 0.008;
+  const inset = 0.0; // preserve the boundary selected by the user
   final og = Uint8List(wo * ho);
   for (var j = 0; j < ho; j++) {
     final v = inset + (1 - 2 * inset) * (j / (ho - 1));
     for (var i = 0; i < wo; i++) {
       final u = inset + (1 - 2 * inset) * (i / (wo - 1));
-      final x = (1 - v) * ((1 - u) * tlx + u * trx) + v * ((1 - u) * blx + u * brx);
-      final y = (1 - v) * ((1 - u) * tly + u * try0) + v * ((1 - u) * bly + u * bry);
+      final x =
+          (1 - v) * ((1 - u) * tlx + u * trx) + v * ((1 - u) * blx + u * brx);
+      final y =
+          (1 - v) * ((1 - u) * tly + u * try0) + v * ((1 - u) * bly + u * bry);
       final x0 = _ci(x.floor(), 0, gw - 2);
       final y0 = _ci(y.floor(), 0, gh - 2);
       final fx = _cd(x - x0, 0.0, 1.0);
@@ -4178,7 +6006,8 @@ img.Image? _warpAndEnhance(img.Image im, List<double> q) {
       final a = g[y0 * gw + x0], b = g[y0 * gw + x0 + 1];
       final c = g[(y0 + 1) * gw + x0], d = g[(y0 + 1) * gw + x0 + 1];
       og[j * wo + i] =
-          ((a * (1 - fx) + b * fx) * (1 - fy) + (c * (1 - fx) + d * fx) * fy).round();
+          ((a * (1 - fx) + b * fx) * (1 - fy) + (c * (1 - fx) + d * fx) * fy)
+              .round();
     }
   }
 
@@ -4230,12 +6059,124 @@ img.Image? _warpAndEnhance(img.Image im, List<double> q) {
       final bgv = top * (1 - fy) + bot * fy;
       final n = _cd(og[y * wo + x] / math.max(bgv, 40.0) * 255.0, 0.0, 255.0);
       // منحنى أغمق للكتابة (gamma) علشان الأرقام تفضل تقيلة وواضحة
-      final o = math.pow(_cd((n - 30.0) / (240.0 - 30.0), 0.0, 1.0), 1.6).toDouble();
+      final o = math
+          .pow(_cd((n - 30.0) / (240.0 - 30.0), 0.0, 1.0), 1.6)
+          .toDouble();
       final c = (o * 255).round();
       res.setPixelRgb(x, y, c, c, c);
     }
   }
   return res;
+}
+
+// لو فوق أو تحت الباتش في الصورة كارت/شريط مكتوب فيه الاسم والتاريخ (منفصل عن الورقة بفاصل غامق): نوسّع القص ليشمله
+// (بنقرا الصورة الأصلية بس، ومبنكتبش أي حاجة جوه الملف). لو مفيش شريط بيرجّع نفس القص.
+// بيرجّع المسافة (نسبة من طول الورقة) اللي لازم نوسّع بيها، أو 0 لو مفيش شريط.
+double _captionExtent(img.Image im, List<double> q, bool top) {
+  try {
+    final hq =
+        (_dist(q[0], q[1], q[4], q[5]) + _dist(q[2], q[3], q[6], q[7])) / 2;
+    final wq =
+        (_dist(q[0], q[1], q[2], q[3]) + _dist(q[4], q[5], q[6], q[7])) / 2;
+    if (hq < 150 || wq < 60) return 0;
+    // الحافة اللي بندوّر بعدها (e1,e2) والحافة المقابلة لها (o1,o2)
+    final e1x = top ? q[0] : q[4], e1y = top ? q[1] : q[5];
+    final e2x = top ? q[2] : q[6], e2y = top ? q[3] : q[7];
+    final o1x = top ? q[4] : q[0], o1y = top ? q[5] : q[1];
+    final o2x = top ? q[6] : q[2], o2y = top ? q[7] : q[3];
+    const maxExt = 0.35;
+    const steps = 140;
+    const cols = 31;
+    final prof = <double>[];
+    var hitEdge = false;
+    for (var k = 0; k <= steps; k++) {
+      final t = maxExt * k / steps;
+      var sum = 0.0;
+      var n = 0;
+      var out = false;
+      for (var i = 0; i < cols; i++) {
+        final u = 0.15 + 0.7 * i / (cols - 1);
+        final ex = e1x * (1 - u) + e2x * u, ey = e1y * (1 - u) + e2y * u;
+        final ox = o1x * (1 - u) + o2x * u, oy = o1y * (1 - u) + o2y * u;
+        final x = ex + (ex - ox) * t, y = ey + (ey - oy) * t;
+        if (x < 2 || y < 2 || x > im.width - 3 || y > im.height - 3) {
+          out = true;
+          break;
+        }
+        final p = im.getPixel(x.round(), y.round());
+        sum += (p.r * 299 + p.g * 587 + p.b * 114) / 1000;
+        n++;
+      }
+      if (out) {
+        hitEdge = true;
+        break;
+      }
+      prof.add(sum / n);
+    }
+    if (prof.length < 10) return 0;
+    final lo = prof.reduce(math.min), hi = prof.reduce(math.max);
+    if (hi - lo < 50) return 0;
+    final mid = (lo + hi) / 2;
+    // ورقة (فاتح) -> فاصل غامق -> كارت فاتح -> غامق/نهاية الصورة
+    var k1 = 0;
+    while (k1 < prof.length && prof[k1] >= mid) k1++;
+    if (k1 >= prof.length) return 0;
+    var k2 = k1;
+    while (k2 < prof.length && prof[k2] < mid) k2++;
+    if (k2 >= prof.length) return 0;
+    const per = maxExt / steps;
+    // سطور الكتابة جوه الكارت (الاسم / التاريخ) متوسط سطوعها بيقل عن الحد فكانت بتتحسب نهاية الكارت:
+    // نعدّي أي فجوة غامقة قصيرة (أقل من ~3.5% من طول الورقة) لو بعدها فاتح تاني أو وصلنا لحافة الصورة
+    final tolDark = (0.035 / per).round();
+    var k3 = k2;
+    while (k3 < prof.length) {
+      if (prof[k3] >= mid) {
+        k3++;
+        continue;
+      }
+      var e = k3;
+      while (e < prof.length && prof[e] < mid) e++;
+      if (e - k3 <= tolDark && (e < prof.length || hitEdge)) {
+        k3 = e;
+        continue;
+      }
+      break;
+    }
+    if ((k2 - k1) * per > 0.10) return 0; // الفاصل كبير: مش كارت لازق في الباتش
+    if ((k3 - k2) * per < 0.03) return 0; // الشريط الفاتح قصير: مش كارت
+    if (k3 >= prof.length && !hitEdge) {
+      var minInside = 255.0;
+      for (var idx = k2; idx < prof.length; idx++) {
+        if (prof[idx] < minInside) minInside = prof[idx];
+      }
+      if (hi - minInside < 25) return 0; // خلفية سادة بدون كتابة
+    }
+    return per * (math.min(k3, prof.length) - 1) + 0.015;
+  } catch (_) {
+    return 0;
+  }
+}
+
+List<double> _extendForCaption(img.Image im, List<double> q) {
+  final tb = _captionExtent(im, q, false); // تحت
+  final tt = _captionExtent(im, q, true); // فوق
+  if (tb <= 0 && tt <= 0) return q;
+  final mx = (im.width - 1).toDouble(), my = (im.height - 1).toDouble();
+  final r = List<double>.from(q);
+  if (tt > 0) {
+    // الحافة العليا بتتحرك لفوق (بعيد عن الحافة السفلى)
+    r[0] = _cd(q[0] + (q[0] - q[4]) * tt, 0.0, mx);
+    r[1] = _cd(q[1] + (q[1] - q[5]) * tt, 0.0, my);
+    r[2] = _cd(q[2] + (q[2] - q[6]) * tt, 0.0, mx);
+    r[3] = _cd(q[3] + (q[3] - q[7]) * tt, 0.0, my);
+  }
+  if (tb > 0) {
+    r[4] = _cd(q[4] + (q[4] - q[0]) * tb, 0.0, mx);
+    r[5] = _cd(q[5] + (q[5] - q[1]) * tb, 0.0, my);
+    r[6] = _cd(q[6] + (q[6] - q[2]) * tb, 0.0, mx);
+    r[7] = _cd(q[7] + (q[7] - q[3]) * tb, 0.0, my);
+  }
+  return r;
 }
 
 // بتشتغل في Isolate. بترجّع مسارات الصفحات (صفحة لكل باتش). فاضي = استخدم الصورة الأصلية.
@@ -4253,10 +6194,14 @@ List<String> _scanToPages(String src, String base) {
     var im = img.decodeImage(File(src).readAsBytesSync());
     if (im != null) {
       im = img.bakeOrientation(im);
-      var quads = _detectReceipts(im);
-      if (quads.isEmpty) quads = _detectReceipts(im, mode: 1);
-      if (quads.isEmpty) quads = _detectReceipts(im, mode: 2);
-      for (final q in quads) {
+      // الترابيزة الفاتحة بتخلّي الكشف الأول يعتبر الصورة كلها ورقة: نجرّب كل الطرق الأول، وبعدين نرجع للصورة كاملة
+      final det = _detectBest(im);
+      final quads = det.conf >= .55 ? det.quads : <List<double>>[];
+      try {
+        File('${base}_conf').writeAsStringSync(det.conf.toStringAsFixed(3));
+      } catch (_) {}
+      for (final q0 in quads) {
+        final q = _extendForCaption(im, q0);
         final o = _warpAndEnhance(im, q);
         if (o == null) continue;
         final p = '${base}_${out.length}.jpg';
@@ -4273,25 +6218,830 @@ List<String> _scanToPages(String src, String base) {
   return out;
 }
 
-Future<List<String>> scanReceiptAsync(String src) async {
+// ───────── القص اليدوي: لكل باتش 4 أركان (نسب 0..1 من الصورة بعد تصحيح الاتجاه) بترتيب tl, tr, bl, br ─────────
+// الصورة الواحدة ممكن يبقى فيها أكتر من باتش: بنخزّن قايمة أركان (واحدة لكل باتش)
+final String cropStorePath = '$baseDir/.app_crops.json';
+
+Map<String, dynamic> _loadCrops() {
   try {
-    final st = File(src).statSync();
-    Directory('$baseDir/.scans').createSync(recursive: true);
-    final safe = baseName(src).replaceAll(RegExp(r'[^A-Za-z0-9_\-]'), '_');
-    final base = '$baseDir/.scans/v2_${safe}_${st.size}_${st.modified.millisecondsSinceEpoch}';
-    return await Isolate.run(() => _scanToPages(src, base));
+    return Map<String, dynamic>.from(
+      jsonDecode(File(cropStorePath).readAsStringSync()) as Map,
+    );
+  } catch (_) {
+    return <String, dynamic>{};
+  }
+}
+
+final Map<String, String> _sourceSignatures = {};
+String sourceIdentity(String path) {
+  try {
+    final f = File(path), st = f.statSync();
+    final ck = '$path:${st.size}:${st.modified.microsecondsSinceEpoch}';
+    final cached = _sourceSignatures[ck];
+    if (cached != null) return cached;
+    var hash = 2166136261;
+    final r = f.openSync();
+    try {
+      for (final off in <int>{
+        0,
+        math.max(0, st.size ~/ 2 - 256),
+        math.max(0, st.size - 512),
+      }) {
+        r.setPositionSync(off);
+        for (final b in r.readSync(math.min(512, st.size - off))) {
+          hash = ((hash ^ b) * 16777619) & 0xffffffff;
+        }
+      }
+    } finally {
+      r.closeSync();
+    }
+    final id = '${st.size}:$hash';
+    if (_sourceSignatures.length > 512) _sourceSignatures.clear();
+    return _sourceSignatures[ck] = id;
+  } catch (_) {
+    return '';
+  }
+}
+
+dynamic _cropValueForPath(String path, Map<String, dynamic> store) {
+  final id = sourceIdentity(path),
+      bound = store['path:$path'],
+      named = store[baseName(path)];
+  if (bound is Map && bound['source'] == id) return bound;
+  if (named is Map &&
+      named['source'] == id &&
+      (named['path'] == null || named['path'] == path))
+    return named;
+  final shared = store['image:$id'];
+  if (shared is Map) {
+    final other = shared['path'];
+    final liveCopy =
+        other is String &&
+        other != path &&
+        File(other).existsSync() &&
+        sourceIdentity(other) == id;
+    if (!liveCopy) return shared;
+  } else if (shared != null)
+    return shared;
+  if (bound != null) return bound;
+  if (named != null &&
+      (named is! Map || named['path'] == null || named['path'] == path))
+    return named;
+  return null;
+}
+
+// A full byte comparison is used at replacement, not a timestamp or sampled hash.
+bool sameReceiptFileBytes(String a, String b) {
+  RandomAccessFile? x, y;
+  try {
+    if (a == b) return File(a).existsSync();
+    if (!File(a).existsSync() || !File(b).existsSync()) return false;
+    x = File(a).openSync();
+    y = File(b).openSync();
+    if (x.lengthSync() != y.lengthSync()) return false;
+    while (true) {
+      final p = x.readSync(65536), q = y.readSync(65536);
+      if (p.length != q.length) return false;
+      if (p.isEmpty) return true;
+      for (var i = 0; i < p.length; i++) {
+        if (p[i] != q[i]) return false;
+      }
+    }
+  } catch (_) {
+    return false;
+  } finally {
+    try {
+      x?.closeSync();
+    } catch (_) {}
+    try {
+      y?.closeSync();
+    } catch (_) {}
+  }
+}
+
+void bindMovedCropRecord(
+  Map raw,
+  String path, {
+  Map<String, String> names = const {},
+}) {
+  try {
+    if (raw['source'] != sourceIdentity(path)) return;
+    final m = _loadCrops();
+    final v = Map<String, dynamic>.from(raw)
+      ..['path'] = path
+      ..['modified'] = File(path).statSync().modified.microsecondsSinceEpoch;
+    if (v['merges'] is List)
+      v['merges'] = [
+        for (final n in v['merges']) names[n.toString()] ?? n.toString(),
+      ];
+    m[baseName(path)] = v;
+    m['path:$path'] = v;
+    m['image:${v['source']}'] = v;
+    final f = File('$cropStorePath.tmp')..createSync(recursive: true);
+    f.writeAsStringSync(jsonEncode(m), flush: true);
+    f.renameSync(cropStorePath);
+    cropRev.value++;
+  } catch (_) {}
+}
+
+Map? recoverableCropRecord(String path) {
+  try {
+    final raw = _cropValueForPath(path, _loadCrops());
+    if (raw is Map &&
+        raw['source'] == sourceIdentity(path) &&
+        raw['v'] == kCropVersion &&
+        raw['mode'] == 'manual' &&
+        _readCropQuads(raw['quads']) != null)
+      return raw;
+  } catch (_) {}
+  return null;
+}
+
+List<String> recoverableManualPages(String path) {
+  final raw = recoverableCropRecord(path);
+  if (raw == null || raw['pages'] is! List) return [];
+  final out = <String>[];
+  for (final v in raw['pages']) {
+    if (v is! Map || v['path'] is! String) return [];
+    final p = v['path'] as String;
+    if (!_savedScanFile(p) ||
+        sourceIdentity(p) != v['identity'] ||
+        File(p).statSync().modified.microsecondsSinceEpoch != v['modified'])
+      return [];
+    out.add(p);
+  }
+  return out.length == _readCropQuads(raw['quads'])!.length ? out : <String>[];
+}
+
+bool restoreSavedManualSelection(String path) {
+  final raw = recoverableCropRecord(path), pages = recoverableManualPages(path);
+  if (raw == null || pages.isEmpty) return false;
+  return saveCrop(
+    path,
+    _readCropQuads(raw['quads']),
+    pages: pages,
+    mergeNames: raw['merges'] is List
+        ? [for (final n in raw['merges']) n.toString()]
+        : <String>[],
+    turns: (raw['turns'] as int?) ?? 0,
+  );
+}
+
+List<double>? orderManualCropPoints(List<Offset> points) {
+  if (points.length != 4 ||
+      points.any(
+        (p) =>
+            !p.dx.isFinite ||
+            !p.dy.isFinite ||
+            p.dx < 0 ||
+            p.dx > 1 ||
+            p.dy < 0 ||
+            p.dy > 1,
+      ))
+    return null;
+  for (var i = 0; i < 4; i++)
+    for (var j = i + 1; j < 4; j++)
+      if ((points[i] - points[j]).distance < .02) return null;
+  final cx = points.fold<double>(0, (a, p) => a + p.dx) / 4,
+      cy = points.fold<double>(0, (a, p) => a + p.dy) / 4;
+  final p = List<Offset>.from(points)
+    ..sort(
+      (a, b) => math
+          .atan2(a.dy - cy, a.dx - cx)
+          .compareTo(math.atan2(b.dy - cy, b.dx - cx)),
+    );
+  for (var i = 0; i < 4; i++) {
+    final a = p[i], b = p[(i + 1) % 4], c = p[(i + 2) % 4];
+    if ((b.dx - a.dx) * (c.dy - b.dy) - (b.dy - a.dy) * (c.dx - b.dx) <= .00001)
+      return null;
+  }
+  var start = 0;
+  for (var i = 1; i < 4; i++)
+    if (p[i].dx + p[i].dy < p[start].dx + p[start].dy) start = i;
+  final v = [for (var i = 0; i < 4; i++) p[(start + i) % 4]];
+  final q = <double>[
+    v[0].dx,
+    v[0].dy,
+    v[1].dx,
+    v[1].dy,
+    v[3].dx,
+    v[3].dy,
+    v[2].dx,
+    v[2].dy,
+  ];
+  return safeCropQuad(q, 1, 1) ? q : null;
+}
+
+Map? cropRecord(String path) {
+  final store = _loadCrops(), id = sourceIdentity(path);
+  final v = _cropValueForPath(path, store);
+  if (v is Map &&
+      v['source'] == id &&
+      v['v'] == kCropVersion &&
+      v['modified'] == File(path).statSync().modified.microsecondsSinceEpoch)
+    return v;
+  return null;
+}
+
+bool fullOriginalOf(String path) => cropRecord(path)?['mode'] == 'original';
+bool cropNeedsReview(String path) {
+  final v = _loadCrops()[baseName(path)];
+  return v != null && cropRecord(path) == null;
+}
+
+List<List<double>>? _readCropQuads(dynamic v) {
+  if (v is! List || v.isEmpty) return null;
+  try {
+    final list = v.first is num ? [v] : v;
+    final out = <List<double>>[];
+    for (final a in list) {
+      if (a is! List) return null;
+      final q = [for (final x in a) (x as num).toDouble()];
+      if (!safeCropQuad(q, 1, 1)) return null;
+      out.add(q);
+    }
+    return out.isEmpty ? null : out;
+  } catch (_) {
+    return null;
+  }
+}
+
+List<List<double>>? cropOf(String path) =>
+    _readCropQuads(cropRecord(path)?['quads']);
+bool saveCrop(
+  String path,
+  List<List<double>>? qs, {
+  bool original = false,
+  List<String>? pages,
+  List<String>? mergeNames,
+  int turns = 0,
+}) {
+  try {
+    final m = _loadCrops();
+    if (qs == null && !original) {
+      m.remove(baseName(path));
+      m.remove('image:${sourceIdentity(path)}');
+      m.remove('path:$path');
+    } else {
+      if (qs != null && _readCropQuads(qs) == null) return false;
+      final outputs = <Map<String, dynamic>>[];
+      if (pages != null) {
+        if (qs == null || pages.length != qs.length) return false;
+        for (final p in pages) {
+          if (!_savedScanFile(p)) return false;
+          outputs.add({
+            'path': p,
+            'identity': sourceIdentity(p),
+            'modified': File(p).statSync().modified.microsecondsSinceEpoch,
+          });
+        }
+      }
+      m[baseName(path)] = {
+        'v': kCropVersion,
+        'source': sourceIdentity(path),
+        'modified': File(path).statSync().modified.microsecondsSinceEpoch,
+        'mode': original ? 'original' : 'manual',
+        'turns': turns % 4,
+        'path': path,
+        if (mergeNames != null) 'merges': List<String>.from(mergeNames),
+        'quads': qs,
+        if (pages != null) 'pages': outputs,
+      };
+      m['image:${sourceIdentity(path)}'] = m[baseName(path)];
+      m['path:$path'] = m[baseName(path)];
+    }
+    final f = File('$cropStorePath.tmp')..createSync(recursive: true);
+    f.writeAsStringSync(jsonEncode(m), flush: true);
+    f.renameSync(cropStorePath);
+    cropRev.value++;
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+// A selected image is read-only. Only the review's explicit manual-save action
+// may create scan pixels. Missing manual results are never silently rebuilt.
+class PdfImageSelection {
+  final List<String> pages;
+  final bool manual;
+  final String? issue;
+  const PdfImageSelection(this.pages, {this.manual = false, this.issue});
+  bool get needsChoice => issue != null;
+}
+
+bool _savedScanFile(String p) {
+  RandomAccessFile? file;
+  try {
+    if (p.split(Platform.pathSeparator).contains('..')) return false;
+    if (!p.startsWith('$baseDir/.manual_scans/') &&
+        !p.startsWith('$baseDir/.scans/'))
+      return false;
+    if (FileSystemEntity.typeSync(p, followLinks: false) !=
+        FileSystemEntityType.file)
+      return false;
+    file = File(p).openSync();
+    final length = file.lengthSync();
+    if (length < 4) return false;
+    final header = file.readSync(math.min(length, 65536));
+    file.setPositionSync(length - 2);
+    final end = file.readSync(2);
+    return end.length == 2 &&
+        end[0] == 255 &&
+        end[1] == 217 &&
+        _jpegSize(header) != null;
+  } catch (_) {
+    return false;
+  } finally {
+    try {
+      file?.closeSync();
+    } catch (_) {}
+  }
+}
+
+void _rememberCropSourceAlias(
+  String path,
+  Map raw,
+  Map<String, dynamic> store,
+) {
+  if (store['path:$path'] is Map &&
+      (store['path:$path'] as Map)['source'] == raw['source'])
+    return;
+  try {
+    final value = Map<String, dynamic>.from(raw)..['path'] = path;
+    store['path:$path'] = value;
+    store['image:${raw['source']}'] = value;
+    store[baseName(path)] = value;
+    final f = File('$cropStorePath.tmp')..createSync(recursive: true);
+    f.writeAsStringSync(jsonEncode(store), flush: true);
+    f.renameSync(cropStorePath);
+  } catch (_) {
+    // Reading a valid saved image remains possible if alias bookkeeping fails.
+  }
+}
+
+PdfImageSelection pdfImageSelection(
+  String path, {
+  Map<String, dynamic>? store,
+}) {
+  try {
+    if (!File(path).existsSync()) {
+      return const PdfImageSelection(
+        [],
+        issue: 'الصورة المستلمة مش موجودة. رجّعها قبل تجهيز الـ PDF.',
+      );
+    }
+    final m = store ?? _loadCrops(), id = sourceIdentity(path);
+    final raw = _cropValueForPath(path, m);
+    if (raw == null) return PdfImageSelection([path]);
+    final manual =
+        raw is List ||
+        (raw is Map && (raw['mode'] == 'manual' || raw['quads'] != null));
+    if (!manual) return PdfImageSelection([path]);
+    if (raw is! Map ||
+        raw['source'] != id ||
+        raw['v'] != kCropVersion ||
+        raw['modified'] !=
+            File(path).statSync().modified.microsecondsSinceEpoch) {
+      return const PdfImageSelection(
+        [],
+        manual: true,
+        issue: 'اختيار سكنر يدوي قديم أو الصورة اتغيّرت. اختار الأصل أو اعمل سكنر يدوي من جديد.',
+      );
+    }
+    final qs = _readCropQuads(raw['quads']);
+    if (qs == null) {
+      return const PdfImageSelection(
+        [],
+        manual: true,
+        issue: 'حدود السكنر المحفوظة مش صالحة. اختار الأصل أو اعمل سكنر يدوي.',
+      );
+    }
+    _rememberCropSourceAlias(path, raw, m);
+    final stored = raw['pages'];
+    if (stored is List) {
+      final pages = <String>[];
+      for (final v in stored) {
+        if (v is! Map || v['path'] is! String || v['identity'] is! String)
+          break;
+        final p = v['path'] as String;
+        if (!_savedScanFile(p) ||
+            sourceIdentity(p) != v['identity'] ||
+            File(p).statSync().modified.microsecondsSinceEpoch != v['modified'])
+          break;
+        pages.add(p);
+      }
+      if (pages.length == qs.length && pages.length == stored.length) {
+        return PdfImageSelection(pages, manual: true);
+      }
+    } else {
+      // Read an existing legacy MANUAL cache only. Never call its generator.
+      final st = File(path).statSync();
+      final safe = baseName(path).replaceAll(RegExp(r'[^A-Za-z0-9_\-]'), '_');
+      final tag =
+          'm9_${qs.expand((q) => q).map((v) => (v * 10000).round()).join('_').hashCode.toUnsigned(32)}';
+      final base =
+          '$baseDir/.scans/${tag}_${safe}_${st.size}_${st.modified.millisecondsSinceEpoch}';
+      final pages = [for (var i = 0; i < qs.length; i++) '${base}_$i.jpg'];
+      if (pages.every(_savedScanFile))
+        return PdfImageSelection(pages, manual: true);
+    }
+    return const PdfImageSelection(
+      [],
+      manual: true,
+      issue: 'نتيجة السكنر اليدوي المحفوظة مفقودة أو اتغيّرت. اختار الأصل أو أعد السكنر بالزر.',
+    );
+  } catch (_) {
+    return const PdfImageSelection(
+      [],
+      issue: 'تعذّر قراءة اختيار الصورة. راجعه قبل تجهيز الـ PDF.',
+    );
+  }
+}
+
+List<ReceiptItem> pendingPdfImageChoices(Iterable<ReceiptItem> items) {
+  final store = _loadCrops();
+  return [
+    for (final r in items)
+      if (pdfImageSelection(r.path, store: store).needsChoice) r,
+  ];
+}
+
+List<String> selectedPdfPages(String path) {
+  final selected = pdfImageSelection(path);
+  if (selected.needsChoice) {
+    throw StateError('${baseName(path)}: ${selected.issue}');
+  }
+  return selected.pages;
+}
+
+// بيتغير لما قص يدوي يتحفظ علشان الصور المصغرة تتحدّث
+final ValueNotifier<int> cropRev = ValueNotifier<int>(0);
+final Map<String, String> _thumbMemo = <String, String>{};
+Future<void> _thumbLock =
+    Future<void>.value(); // بنحسب مصغرة واحدة في كل مرة علشان الأجهزة القديمة
+
+// صورة مصغرة للباتش بعد القص (نفس الصفحة اللي بتدخل الـ PDF). لحد ما تجهز بتعرض الصورة الأصلية.
+class _ReceiptThumb extends StatefulWidget {
+  final String path;
+  final bool load; // false أثناء الفحص علشان ما نزاحمش المعالجة
+  final double size;
+  const _ReceiptThumb({
+    super.key,
+    required this.path,
+    this.load = true,
+    this.size = 44,
+  });
+
+  @override
+  State<_ReceiptThumb> createState() => _ReceiptThumbState();
+}
+
+class _ReceiptThumbState extends State<_ReceiptThumb> {
+  String? _crop;
+  int _gen = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    cropRev.addListener(_load);
+    _load();
+  }
+
+  @override
+  void didUpdateWidget(covariant _ReceiptThumb old) {
+    super.didUpdateWidget(old);
+    if (old.path != widget.path) {
+      _crop = null;
+      _load();
+    } else if (widget.load && !old.load) {
+      _load();
+    }
+  }
+
+  @override
+  void dispose() {
+    cropRev.removeListener(_load);
+    super.dispose();
+  }
+
+  Future<void> _load() async {
+    if (!widget.load) return;
+    final gen = ++_gen;
+    final p = widget.path;
+    String? res;
+    try {
+      final f = File(p);
+      if (!f.existsSync()) return;
+      final st = f.statSync();
+      final key =
+          '$p|${st.size}|${st.modified.millisecondsSinceEpoch}|${cropRev.value}|${jsonEncode(cropRecord(p))}';
+      res = _thumbMemo[key];
+      if (res != null && !File(res).existsSync()) res = null;
+      if (res == null) {
+        final prev = _thumbLock;
+        final done = Completer<void>();
+        _thumbLock = done.future;
+        try {
+          await prev;
+          if (!mounted || gen != _gen) return;
+          final selected = pdfImageSelection(p);
+          final l = selected.needsChoice ? <String>[] : selected.pages;
+          if (l.isNotEmpty) {
+            res = l.first;
+            _thumbMemo[key] = res;
+          }
+        } finally {
+          done.complete();
+        }
+      }
+    } catch (_) {}
+    if (!mounted || gen != _gen) return;
+    if (res != _crop) setState(() => _crop = res);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final sz = widget.size;
+    return SizedBox(
+      width: sz,
+      height: sz,
+      child: Image.file(
+        File(_crop ?? widget.path),
+        key: ValueKey(_crop ?? widget.path),
+        width: sz,
+        height: sz,
+        cacheWidth: (sz * 3).round(),
+        fit: BoxFit.cover,
+        alignment: Alignment.topCenter,
+        gaplessPlayback: true,
+        errorBuilder: (_, __, ___) =>
+            Icon(Icons.image_not_supported_outlined, size: sz * 0.5),
+      ),
+    );
+  }
+}
+
+// ───────── ضم باتش من صورة تانية: الصورة "المضيفة" بتاخد صور تانية جنبها في نفس صفحة الـ PDF ─────────
+// (الحسابات مبتتغيرش: كل صورة بمبلغها، الضم بيأثر على شكل الـ PDF بس)
+final String mergeStorePath = '$baseDir/.app_merge.json';
+
+Map<String, dynamic> _loadMerges() {
+  var result = <String, dynamic>{};
+  try {
+    result = Map<String, dynamic>.from(
+      jsonDecode(File(mergeStorePath).readAsStringSync()) as Map,
+    );
+  } catch (_) {}
+  final crops = _loadCrops();
+  final paths = {
+    for (final v in crops.values)
+      if (v is Map && v['path'] is String) v['path'] as String,
+  };
+  for (final path in paths) {
+    final raw = _cropValueForPath(path, crops);
+    if (raw is! Map || raw['merges'] is! List) continue;
+    final name = baseName(path);
+    if (!File(path).existsSync() ||
+        raw['source'] != sourceIdentity(path) ||
+        raw['v'] != kCropVersion ||
+        raw['modified'] !=
+            File(path).statSync().modified.microsecondsSinceEpoch)
+      result.remove(name);
+    else if ((raw['merges'] as List).isEmpty)
+      result.remove(name);
+    else
+      result[name] = List.from(raw['merges']);
+  }
+  return result;
+}
+
+List<String> mergeOf(String path) {
+  final m = _loadCrops();
+  final raw = _cropValueForPath(path, m);
+  if (raw is Map && raw['merges'] is List) {
+    final valid = cropRecord(path);
+    return valid == null
+        ? <String>[]
+        : [for (final n in raw['merges']) n.toString()];
+  }
+  final v = _loadMerges()[baseName(path)];
+  return v is List ? [for (final e in v) e.toString()] : <String>[];
+}
+
+// لو الصورة دي مضمومة لصورة تانية: بيرجّع اسم المضيفة
+String? mergedInto(String path) {
+  final n = baseName(path);
+  for (final e in _loadMerges().entries) {
+    final v = e.value;
+    if (v is List && v.map((x) => x.toString()).contains(n)) return e.key;
+  }
+  return null;
+}
+
+void saveMerge(String path, List<String>? names) {
+  try {
+    final m = _loadMerges();
+    if (names == null || names.isEmpty) {
+      m.remove(baseName(path));
+    } else {
+      m[baseName(path)] = names;
+    }
+    File(mergeStorePath)
+      ..createSync(recursive: true)
+      ..writeAsStringSync(jsonEncode(m));
+  } catch (_) {}
+}
+
+class MergeCand {
+  final String path, label, sub;
+  const MergeCand(this.path, this.label, this.sub);
+}
+
+class CropResult {
+  final List<List<double>>? quads; // null + clear = مسح القص اليدوي
+  final List<String> merged; // أسماء ملفات الصور المضمومة
+  final bool clear;
+  final int turns;
+  const CropResult(
+    this.quads,
+    this.merged, {
+    this.clear = false,
+    this.turns = 0,
+  });
+}
+
+// شمال لليمين (زي ترتيب الباتشات في الـ PDF)
+List<List<double>> _sortQuads(List<List<double>> qs) {
+  final l = qs.map((q) => List<double>.from(q)).toList();
+  double cx(List<double> q) => (q[0] + q[2] + q[4] + q[6]) / 4;
+  double cy(List<double> q) => (q[1] + q[3] + q[5] + q[7]) / 4;
+  l.sort((a, b) {
+    final c = cx(a).compareTo(cx(b));
+    return c != 0 ? c : cy(a).compareTo(cy(b));
+  });
+  return l;
+}
+
+// بتشتغل في Isolate: قص يدوي بالأركان اللي المستخدم حددها (صفحة لكل باتش)
+List<String> _scanManual(
+  String src,
+  String base,
+  List<List<double>> qs, [
+  int turns = 0,
+]) {
+  try {
+    final cached = <String>[];
+    while (File('${base}_${cached.length}.jpg').existsSync()) {
+      cached.add('${base}_${cached.length}.jpg');
+    }
+    if (cached.length == qs.length) return cached;
+    var im = img.decodeImage(File(src).readAsBytesSync());
+    if (im == null) return <String>[];
+    im = img.bakeOrientation(im);
+    if (turns % 4 != 0) im = img.copyRotate(im, angle: (turns % 4) * 90);
+    final w = im.width.toDouble(), h = im.height.toDouble();
+    final out = <String>[];
+    for (var k = 0; k < qs.length; k++) {
+      final q = qs[k];
+      final px = <double>[
+        for (var i = 0; i < 8; i++) q[i] * (i.isEven ? w : h),
+      ];
+      final o = _warpAndEnhance(im, px);
+      if (o == null) continue;
+      final p = '${base}_${out.length}.jpg';
+      File(p).writeAsBytesSync(img.encodeJpg(o, quality: 90));
+      out.add(p);
+    }
+    return out;
   } catch (_) {
     return <String>[];
   }
 }
 
+// بتشتغل في Isolate: نسخة معاينة مصغّرة للصورة + الأركان (المحفوظة أو التلقائية)
+Map<String, dynamic> _prepCrop(
+  String src,
+  String dst,
+  List<List<double>>? saved,
+) {
+  var im = img.decodeImage(File(src).readAsBytesSync());
+  if (im == null) throw Exception('decode failed');
+  im = img.bakeOrientation(im);
+  final k = math.min(1.0, 1600.0 / math.max(im.width, im.height));
+  if (k < 1.0) {
+    im = img.copyResize(
+      im,
+      width: (im.width * k).round(),
+      height: (im.height * k).round(),
+      interpolation: img.Interpolation.linear,
+    );
+  }
+  File(dst).writeAsBytesSync(img.encodeJpg(im, quality: 88));
+  List<List<double>>? qs = saved;
+  var auto = false;
+  var conf = 1.0;
+  if (qs == null) {
+    try {
+      final det = _detectBest(im);
+      conf = det.conf;
+      final quads = det.conf >= .55 ? det.quads : <List<double>>[];
+      if (quads.isNotEmpty) {
+        final iw0 = im.width, ih0 = im.height;
+        qs = <List<double>>[
+          for (final a in quads)
+            [
+              for (var i = 0; i < 8; i++)
+                _cd(a[i] / (i.isEven ? iw0 : ih0), 0.0, 1.0),
+            ],
+        ];
+        auto = true;
+      }
+    } catch (_) {}
+  }
+  qs ??= <List<double>>[List<double>.from(kFullQuad)];
+  return <String, dynamic>{
+    'w': im.width,
+    'h': im.height,
+    'qs': qs,
+    'auto': auto,
+    'conf': conf,
+  };
+}
+
+// بتشتغل في Isolate: المعاينة الحية للقص (نفس دالة الفرد والتحسين اللي بتتستخدم في الـ PDF)
+List<Uint8List> _warpPreview(String path, List<List<double>> qs) {
+  final res = <Uint8List>[];
+  try {
+    final im = img.decodeJpg(File(path).readAsBytesSync());
+    if (im == null) return res;
+    final w = im.width.toDouble(), h = im.height.toDouble();
+    for (final q in qs) {
+      final px = <double>[
+        for (var i = 0; i < 8; i++) q[i] * (i.isEven ? w : h),
+      ];
+      final o = _warpAndEnhance(im, px);
+      if (o != null) res.add(Uint8List.fromList(img.encodeJpg(o, quality: 85)));
+    }
+  } catch (_) {}
+  return res;
+}
+
+Future<Map<String, dynamic>> prepCropAsync(
+  String src,
+  String dst,
+  List<List<double>>? saved,
+) => Isolate.run(() => _prepCrop(src, dst, saved));
+
+Future<List<Uint8List>> warpPreviewAsync(String path, List<List<double>> qs) =>
+    Isolate.run(() => _warpPreview(path, qs));
+
+final Map<String, double> autoConf =
+    <String, double>{}; // ثقة القص التلقائي لكل صورة (0..1)
+
+int _manualScanSerial = 0;
+Future<List<String>> scanReceiptAsync(
+  String src, {
+  List<List<double>>? manual,
+  bool userRequested = false,
+  int turns = 0,
+}) async {
+  if (!userRequested) {
+    final selected = pdfImageSelection(src);
+    return selected.needsChoice ? <String>[] : selected.pages;
+  }
+  if (manual == null || _readCropQuads(manual) == null) {
+    throw ArgumentError('السكنر اليدوي محتاج حدود صالحة يختارها المستخدم.');
+  }
+  final before = sourceIdentity(src);
+  final modified = File(src).statSync().modified.microsecondsSinceEpoch;
+  Directory('$baseDir/.manual_scans').createSync(recursive: true);
+  final safe = baseName(src).replaceAll(RegExp(r'[^A-Za-z0-9_\-]'), '_');
+  final base =
+      '$baseDir/.manual_scans/m10_${DateTime.now().microsecondsSinceEpoch}_${++_manualScanSerial}_$safe';
+  final pages = await Isolate.run(() => _scanManual(src, base, manual, turns));
+  if (pages.length != manual.length ||
+      !pages.every(_savedScanFile) ||
+      sourceIdentity(src) != before ||
+      File(src).statSync().modified.microsecondsSinceEpoch != modified) {
+    for (final p in pages) {
+      try {
+        File(p).deleteSync();
+      } catch (_) {}
+    }
+    throw StateError(
+      'السكنر اليدوي ما اكتملش أو الصورة اتغيّرت. الاختيار السابق لسه محفوظ.',
+    );
+  }
+  return pages;
+}
 
 // ───────────────── ملء القالب مباشرة جوه ملف الـ xlsx (من غير ما نبوّظ التنسيق) ─────────────────
 Future<List<int>?> loadTemplateBytes() async {
   try {
     final mine = File('$baseDir/template.xlsx');
     if (mine.existsSync()) return mine.readAsBytesSync();
-    final exact = File('$baseDir/نتيجة 00.xlsx');
+    final exact = File('$baseDir/$kOutPrefix 00.xlsx');
     if (exact.existsSync()) return exact.readAsBytesSync();
     final d = Directory(baseDir);
     if (d.existsSync()) {
@@ -4316,7 +7066,8 @@ Future<List<int>?> loadTemplateBytes() async {
 String _firstSheetPath(Archive arc) {
   String? text(String n) {
     for (final f in arc.files) {
-      if (f.name == n) return utf8.decode(f.content as List<int>, allowMalformed: true);
+      if (f.name == n)
+        return utf8.decode(f.content as List<int>, allowMalformed: true);
     }
     return null;
   }
@@ -4348,68 +7099,6 @@ int _colNum(String c) {
   return n;
 }
 
-RegExpMatch? _findRow(String xml, int row) => RegExp(
-        '<row\\b[^>]*\\br="$row"[^>]*?(?:/>|>.*?</row>)',
-        dotAll: true)
-    .firstMatch(xml);
-
-double _readNum(String xml, String col, int row) {
-  final rm = _findRow(xml, row);
-  if (rm == null) return 0.0;
-  for (final m in _cellRe.allMatches(rm.group(0)!)) {
-    final cell = m.group(0)!;
-    final open = RegExp(r'<c\b[^>]*?>').firstMatch(cell)!.group(0)!;
-    final r = RegExp(r'\br="([A-Z]+)\d+"').firstMatch(open);
-    if (r == null || r.group(1) != col) continue;
-    final t = RegExp(r'\bt="([^"]+)"').firstMatch(open)?.group(1);
-    if (t != null && t != 'n') return 0.0;
-    final v = RegExp(r'<v>([^<]*)</v>').firstMatch(cell)?.group(1);
-    return double.tryParse(v ?? '') ?? 0.0;
-  }
-  return 0.0;
-}
-
-// بيكتب خلية واحدة محافظ على الـ style بتاعها. build(style, oldFormulaElement) -> xml الخلية
-String _setCell(String xml, String col, int row,
-    String Function(String ref, String? style, String? formula) build) {
-  final rm = _findRow(xml, row);
-  if (rm == null) throw Exception('row $row missing');
-  var rowXml = rm.group(0)!;
-  final ref = '$col$row';
-  final target = _colNum(col);
-  RegExpMatch? existing, before;
-  for (final m in _cellRe.allMatches(rowXml)) {
-    final cell = m.group(0)!;
-    final open = RegExp(r'<c\b[^>]*?>').firstMatch(cell)!.group(0)!;
-    final r = RegExp(r'\br="([A-Z]+)\d+"').firstMatch(open);
-    if (r == null) continue;
-    final cn = _colNum(r.group(1)!);
-    if (cn == target) {
-      existing = m;
-      break;
-    }
-    if (cn > target && before == null) before = m;
-  }
-  String? style, formula;
-  if (existing != null) {
-    final cell = existing.group(0)!;
-    final open = RegExp(r'<c\b[^>]*?>').firstMatch(cell)!.group(0)!;
-    style = RegExp(r'\bs="(\d+)"').firstMatch(open)?.group(1);
-    formula = RegExp(r'<f\b[^>]*?(?:/>|>.*?</f>)', dotAll: true).firstMatch(cell)?.group(0);
-  }
-  final newCell = build(ref, style, formula);
-  if (existing != null) {
-    rowXml = rowXml.replaceRange(existing.start, existing.end, newCell);
-  } else if (before != null) {
-    rowXml = rowXml.replaceRange(before.start, before.start, newCell);
-  } else if (rowXml.endsWith('/>')) {
-    rowXml = '${rowXml.substring(0, rowXml.length - 2)}>$newCell</row>';
-  } else {
-    final i = rowXml.lastIndexOf('</row>');
-    rowXml = rowXml.replaceRange(i, i, newCell);
-  }
-  return xml.replaceRange(rm.start, rm.end, rowXml);
-}
 
 class _UnitOut {
   final String name;
@@ -4418,18 +7107,19 @@ class _UnitOut {
   _UnitOut(this.name, this.count, this.amount);
 }
 
-String _xmlEsc(String s) =>
-    s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
-
 String _numStr(double v) {
   final r = double.parse(v.toStringAsFixed(2));
   return r == r.roundToDouble() ? r.toInt().toString() : r.toString();
 }
 
-// بيبني صفحة النتايج: صف العناوين زي ما هو، وصف لكل وحدة بنفس تنسيق أول صف بيانات في القالب
-// (عدد الصفوف = عدد الوحدات اللي اتعرفت من الفحص، بيزيد أو بيقل حسب العدد)
+// النسخة العامة: صفحة النتايج بتتبني من الوحدات اللي في سجل الماكينات (مش صفوف ثابتة).
+// صف العناوين (الصف 1) زي ما هو في القالب، وصف لكل وحدة بنفس تنسيق أول صف بيانات في القالب:
+// B = اسم الوحدة، C = عدد الأجهزة اللي اشتغلت، D = المبلغ، E = كاش (فاضي)، F = D + E
 String buildUnitsSheetXml(String xml, List<_UnitOut> units) {
-  final sd = RegExp(r'<sheetData\b[^>]*?(?:/>|>(.*?)</sheetData>)', dotAll: true).firstMatch(xml);
+  final sd = RegExp(
+    r'<sheetData\b[^>]*?(?:/>|>(.*?)</sheetData>)',
+    dotAll: true,
+  ).firstMatch(xml);
   if (sd == null) throw Exception('sheetData missing');
   final inner = sd.group(1) ?? '';
   final rowRe = RegExp(r'<row\b[^>]*?(?:/>|>.*?</row>)', dotAll: true);
@@ -4437,19 +7127,20 @@ String buildUnitsSheetXml(String xml, List<_UnitOut> units) {
   String? proto;
   for (final m in rowRe.allMatches(inner)) {
     final row = m.group(0)!;
-    final n = int.tryParse(RegExp(r'\br="(\d+)"').firstMatch(row)?.group(1) ?? '') ?? 0;
+    final n =
+        int.tryParse(RegExp(r'\br="(\d+)"').firstMatch(row)?.group(1) ?? '') ??
+        0;
     if (n <= 1) {
       header.write(row);
     } else {
       proto ??= row;
     }
   }
-  final cellRe = RegExp(r'<c\b[^>]*?/>|<c\b[^>]*?>.*?</c>', dotAll: true);
   final protoCells = <String, String>{};
   var rowOpen = '';
   if (proto != null) {
     rowOpen = RegExp(r'<row\b[^>]*?(?=/?>)').firstMatch(proto)!.group(0)!;
-    for (final m in cellRe.allMatches(proto)) {
+    for (final m in _cellRe.allMatches(proto)) {
       final cell = m.group(0)!;
       final open = RegExp(r'<c\b[^>]*?/?>').firstMatch(cell)!.group(0)!;
       final col = RegExp(r'\br="([A-Z]+)\d+"').firstMatch(open)?.group(1);
@@ -4478,7 +7169,9 @@ String buildUnitsSheetXml(String xml, List<_UnitOut> units) {
       final st = styleOf(col);
       switch (col) {
         case 'B':
-          body.write('<c r="B$r"$st t="inlineStr"><is><t xml:space="preserve">${_xmlEsc(u.name)}</t></is></c>');
+          body.write(
+            '<c r="B$r"$st t="inlineStr"><is><t xml:space="preserve">${_xmlEsc(u.name)}</t></is></c>',
+          );
           break;
         case 'C':
           body.write('<c r="C$r"$st><v>${u.count}</v></c>');
@@ -4490,22 +7183,38 @@ String buildUnitsSheetXml(String xml, List<_UnitOut> units) {
           body.write('<c r="E$r"$st/>');
           break;
         case 'F':
-          body.write('<c r="F$r"$st><f>D$r+IF(ISBLANK(E$r),0,E$r)</f><v>${_numStr(u.amount)}</v></c>');
+          body.write(
+            '<c r="F$r"$st><f>D$r+IF(ISBLANK(E$r),0,E$r)</f><v>${_numStr(u.amount)}</v></c>',
+          );
           break;
         default:
           final c = protoCells[col];
           if (c == null || c.contains('<f')) {
             body.write('<c r="$col$r"$st/>');
           } else {
-            body.write(c.replaceFirst(RegExp(r'\br="[A-Z]+\d+"'), 'r="$col$r"'));
+            body.write(
+              c.replaceFirst(RegExp(r'\br="[A-Z]+\d+"'), 'r="$col$r"'),
+            );
           }
       }
     }
     body.write('</row>');
   }
-  var out = xml.replaceRange(sd.start, sd.end, '<sheetData>${header.toString()}${body.toString()}</sheetData>');
+  var out = xml.replaceRange(
+    sd.start,
+    sd.end,
+    '<sheetData>${header.toString()}${body.toString()}</sheetData>',
+  );
   final lastCol = cols.last;
-  out = out.replaceFirst(RegExp(r'<dimension\b[^>]*?/>'), '<dimension ref="A1:$lastCol${units.length + 1}"/>');
+  out = out.replaceFirst(
+    RegExp(r'<dimension\b[^>]*?/>'),
+    '<dimension ref="A1:$lastCol${units.length + 1}"/>',
+  );
+  // الصفوف اتغيرت: أي دمج خلايا أو فورمات مشروط قديم ممكن يبوّظ الملف
+  out = out.replaceAll(
+    RegExp(r'<mergeCells\b[^>]*?(?:/>|>.*?</mergeCells>)', dotAll: true),
+    '',
+  );
   return out;
 }
 
@@ -4516,14 +7225,18 @@ List<int> fillTemplate(List<int> bytes, List<_UnitOut> units) {
   var found = false;
   for (final f in arc.files) {
     if (!f.isFile) continue;
-    if (f.name == 'xl/calcChain.xml') continue; // بيتعمل من جديد، وكان هيبوّظ الملف بعد تغيير الصفوف
+    if (f.name == 'xl/calcChain.xml') continue; // بيتعمل من جديد بعد تغيير الصفوف
     final c = f.content as List<int>;
     if (f.name == sheetPath) {
       found = true;
-      final xml = buildUnitsSheetXml(utf8.decode(c, allowMalformed: true), units);
+      final xml = buildUnitsSheetXml(
+        utf8.decode(c, allowMalformed: true),
+        units,
+      );
       final b = utf8.encode(xml);
       out.addFile(ArchiveFile(f.name, b.length, b));
-    } else if (f.name == '[Content_Types].xml' || f.name == 'xl/_rels/workbook.xml.rels') {
+    } else if (f.name == '[Content_Types].xml' ||
+        f.name == 'xl/_rels/workbook.xml.rels') {
       final t = utf8
           .decode(c, allowMalformed: true)
           .replaceAll(RegExp(r'<Override\b[^>]*calcChain[^>]*?/>'), '')
@@ -4543,6 +7256,504 @@ List<int> fillTemplate(List<int> bytes, List<_UnitOut> units) {
 // ───────────────── قنوات النظام (واتساب مباشر / فتح فولدر) ─────────────────
 const MethodChannel _chan = MethodChannel('pos/native');
 
+// ───────── سجل الفحص التلقائي + فتح الإيصال من الإشعار ─────────
+final ValueNotifier<String?> openReqG = ValueNotifier<String?>(null);
+String _lastOpenP = '';
+DateTime _lastOpenAt = DateTime(2000);
+
+// طلب فتح إيصال معين (من الإشعار أو من السجل): "home|مفتاح" أو "mach|مفتاح"
+void requestOpenG(String payload) {
+  final now = DateTime.now();
+  if (payload == _lastOpenP && now.difference(_lastOpenAt).inSeconds < 3)
+    return; // منع التكرار
+  _lastOpenP = payload;
+  _lastOpenAt = now;
+  openReqG.value = '$payload#${now.microsecondsSinceEpoch}';
+}
+
+String? openKeyOf(String? v, String prefix) {
+  if (v == null || !v.startsWith(prefix)) return null;
+  final h = v.lastIndexOf('#');
+  return v.substring(prefix.length, h > prefix.length ? h : v.length);
+}
+
+class AutoLogEntry {
+  final DateTime t;
+  final String tab; // home | mach
+  final String title;
+  final String text;
+  final bool bad;
+  final String? payload;
+  final String kind; // auto = فحص تلقائي | manual = فحص يدوي | chain = فحص شامل
+  // v101: الكروت اللي عملت التنبيه ده (مفاتيح الإيصالات / sys:اسم الصورة) + رقم إشعار التليفون.
+  // لما كل الكروت دي تتوافق عليها (✓) التنبيه بيتشال من الجرس والعداد وإشعار التليفون بيتمسح.
+  final List<String> keys;
+  final int? nid;
+  bool resolved;
+  AutoLogEntry(
+    this.t,
+    this.tab,
+    this.title,
+    this.text,
+    this.bad,
+    this.payload, {
+    this.kind = 'auto',
+    this.keys = const <String>[],
+    this.nid,
+    this.resolved = false,
+  });
+  Map<String, dynamic> toJson() => {
+    't': t.millisecondsSinceEpoch,
+    'tab': tab,
+    'title': title,
+    'text': text,
+    'bad': bad,
+    'p': payload,
+    'k': kind,
+    if (keys.isNotEmpty) 'ks': keys,
+    if (nid != null) 'nid': nid,
+    if (resolved) 'res': true,
+  };
+  static AutoLogEntry fromJson(Map<String, dynamic> j) => AutoLogEntry(
+    DateTime.fromMillisecondsSinceEpoch((j['t'] as num).toInt()),
+    (j['tab'] ?? 'home') as String,
+    (j['title'] ?? '') as String,
+    (j['text'] ?? '') as String,
+    j['bad'] == true,
+    j['p'] as String?,
+    kind: (j['k'] ?? 'auto') as String,
+    keys: j['ks'] is List
+        ? [for (final k in j['ks'] as List) k.toString()]
+        : const <String>[],
+    nid: (j['nid'] as num?)?.toInt(),
+    resolved: j['res'] == true,
+  );
+}
+
+final List<AutoLogEntry> autoLogG = <AutoLogEntry>[];
+bool _autoLogLoaded = false;
+String get _autoLogPath => '$baseDir/auto_log.json';
+
+void loadAutoLog() {
+  if (_autoLogLoaded) return;
+  _autoLogLoaded = true;
+  try {
+    final f = File(_autoLogPath);
+    if (!f.existsSync()) return;
+    final l = jsonDecode(f.readAsStringSync());
+    if (l is List) {
+      for (final e in l) {
+        if (e is Map)
+          autoLogG.add(AutoLogEntry.fromJson(Map<String, dynamic>.from(e)));
+      }
+    }
+  } catch (_) {}
+}
+
+void _saveAutoLog() {
+  try {
+    Directory(baseDir).createSync(recursive: true);
+    File(
+      _autoLogPath,
+    ).writeAsStringSync(jsonEncode(autoLogG.map((e) => e.toJson()).toList()));
+  } catch (_) {}
+}
+
+final ValueNotifier<int> autoLogTick = ValueNotifier<int>(0);
+
+void _addLog(
+  String tab,
+  String title,
+  String text,
+  bool bad,
+  String? payload,
+  String kind, {
+  List<String> keys = const <String>[],
+  int? nid,
+}) {
+  loadAutoLog();
+  autoLogG.insert(
+    0,
+    AutoLogEntry(
+      DateTime.now(),
+      tab,
+      title,
+      text,
+      bad,
+      payload,
+      kind: kind,
+      keys: keys,
+      nid: nid,
+    ),
+  );
+  while (autoLogG.length > 3000) {
+    autoLogG.removeLast();
+  }
+  _saveAutoLog();
+  autoLogTick.value++;
+}
+
+// بيسجّل في سجل الفحص من غير إشعار (الفحص اليدوي والشامل: بداية ونتيجة وإيقاف وأخطاء وكل ملف)
+void logScan({
+  required String tab,
+  required String title,
+  String text = '',
+  bool bad = false,
+  String kind = 'manual',
+  String? openKey,
+}) {
+  try {
+    _addLog(
+      tab,
+      title,
+      text,
+      bad,
+      openKey == null ? null : '$tab|$openKey',
+      kind,
+      keys: (bad && openKey != null) ? [openKey] : const <String>[],
+    );
+  } catch (_) {}
+}
+
+final ValueNotifier<int> unreadNotifG = ValueNotifier<int>(0);
+
+// v101: عداد الجرس = الإشعارات التلقائية اللي جت بعد آخر مرة فتحت السجل، من غير اللي اتوافق على كروتها
+final Set<AutoLogEntry> _bellUnread = <AutoLogEntry>{};
+void _bellMarkSeen() {
+  _bellUnread.clear();
+  unreadNotifG.value = 0;
+}
+
+// للاختبارات بس
+void debugBellUnread(AutoLogEntry e) => _bellUnread.add(e);
+
+void _bellRecount() {
+  unreadNotifG.value = _bellUnread.where((e) => !e.resolved).length;
+}
+
+// v101: بيراجع التنبيهات اللي ليها كروت: لو كل كروت التنبيه اتوافق عليها (✓) بيتشال من الجرس والعداد
+// وإشعار التليفون بيتمسح. لو الموافقة اتلغت التنبيه بيرجع في السجل. مبيغيّرش أي نتيجة أو مبلغ.
+String _bellSig = '';
+void bellReconcile(String tab, bool? Function(String key) okOf) {
+  try {
+    loadAutoLog();
+    var changed = false;
+    final sig = StringBuffer();
+    for (final e in autoLogG) {
+      if (e.tab != tab || !e.bad || e.keys.isEmpty) continue;
+      var all = true;
+      for (final k in e.keys) {
+        if (okOf(k) != true) {
+          all = false;
+          break;
+        }
+      }
+      sig.write(all ? '1' : '0');
+      if (all == e.resolved) continue;
+      e.resolved = all;
+      changed = true;
+      if (all && e.nid != null) {
+        _chan
+            .invokeMethod('cancelNotify', {'id': e.nid})
+            .catchError((_) => null);
+      }
+    }
+    final s2 = '$tab:$sig';
+    if (!changed && s2 == _bellSig) return;
+    _bellSig = s2;
+    if (changed) {
+      _saveAutoLog();
+      _bellRecount();
+      autoLogTick.value++;
+    }
+  } catch (_) {}
+}
+
+class NotificationBellButton extends StatelessWidget {
+  const NotificationBellButton({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<int>(
+      valueListenable: unreadNotifG,
+      builder: (context, count, _) => IconButton(
+        tooltip: tr('سجل الإشعارات'),
+        icon: Badge(
+          isLabelVisible: count > 0,
+          label: w.Text(count > 99 ? '99+' : '$count'),
+          child: Icon(
+            count > 0
+                ? Icons.notifications_active_outlined
+                : Icons.notifications_outlined,
+          ),
+        ),
+        onPressed: () {
+          _bellMarkSeen();
+          showAutoLog(context);
+        },
+      ),
+    );
+  }
+}
+
+// بيسجّل الإشعار في السجل وبيبعته لشريط التليفون (بصوت واهتزاز لو فيه مشكلة، وهادي لو تمام)
+Future<void> postAutoNotify({
+  required String tab,
+  required String title,
+  required String text,
+  required bool bad,
+  String? openKey,
+  List<String> badKeys = const <String>[],
+}) async {
+  final payload = openKey == null ? null : '$tab|$openKey';
+  // v101: رقم ثابت للإشعار علشان يتمسح من شريط التليفون لما الكروت بتاعته تتوافق عليها
+  var nid = DateTime.now().millisecondsSinceEpoch % 2000000000;
+  if (nid == 7 || nid == 8 || nid == 9) nid = 11;
+  _addLog(
+    tab,
+    title,
+    text,
+    bad,
+    payload,
+    'auto',
+    keys: bad ? badKeys : const <String>[],
+    nid: nid,
+  );
+  if (autoLogG.isNotEmpty) _bellUnread.add(autoLogG.first);
+  _bellRecount();
+  try {
+    await _chan.invokeMethod('notify', {
+      'id': nid,
+      'title': tr(title),
+      'text': tr(text),
+      'alert': bad,
+      if (payload != null) 'open': payload,
+    });
+  } catch (_) {}
+}
+
+void showAutoLog(BuildContext context) {
+  _bellMarkSeen();
+  Navigator.of(context)
+      .push(MaterialPageRoute(builder: (_) => const AutoLogPage()));
+}
+
+class AutoLogPage extends StatefulWidget {
+  const AutoLogPage({super.key});
+
+  @override
+  State<AutoLogPage> createState() => _AutoLogPageState();
+}
+
+class _AutoLogPageState extends State<AutoLogPage> {
+  bool onlyBad = false;
+  String kindF = 'all'; // all | auto | manual | chain
+
+  static String _kindLabel(String k) =>
+      k == 'chain' ? 'فحص شامل' : (k == 'manual' ? 'يدوي' : 'تلقائي');
+
+  @override
+  void initState() {
+    super.initState();
+    loadAutoLog();
+    autoLogTick.addListener(_onTick);
+  }
+
+  static String _hm(DateTime t) =>
+      '${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}';
+
+  void _onTick() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    autoLogTick.removeListener(_onTick);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final now = DateTime.now();
+    bool today(DateTime a) =>
+        a.year == now.year && a.month == now.month && a.day == now.day;
+    final list = autoLogG
+        .where(
+          (e) =>
+              !e.resolved && // v101: اللي اتوافق على كروته مبيظهرش
+              (!onlyBad || e.bad) &&
+              (kindF == 'all' || e.kind == kindF),
+        )
+        .toList();
+    final todayAll = autoLogG.where((e) => today(e.t)).toList();
+    final todayBad = todayAll.where((e) => e.bad && !e.resolved).length;
+    return Scaffold(
+      appBar: AppBar(
+        toolbarHeight: 54,
+        title: w.Text(tr('سجل الفحص')),
+        actions: [
+          const HeaderButtons(),
+          IconButton(
+            tooltip: tr('مشاركة السجل'),
+            icon: const Icon(Icons.ios_share),
+            onPressed: () async {
+              final m = ScaffoldMessenger.of(context);
+              try {
+                final b = StringBuffer('===== سجل الفحص =====\n');
+                for (final e in autoLogG) {
+                  b.writeln(
+                    '[${e.t.toIso8601String().substring(0, 19).replaceFirst('T', ' ')}] '
+                    '(${e.tab == 'mach' ? 'إيصالات الدفع' : 'التقفيل'} / ${_kindLabel(e.kind)}) ${e.title}'
+                    '${e.text.isEmpty ? '' : '\n    ${e.text.replaceAll('\n', '\n    ')}'}',
+                  );
+                }
+                final d = File('$baseDir/id_debug.txt');
+                if (d.existsSync())
+                  b.write('\n===== تفاصيل فنية =====\n${d.readAsStringSync()}');
+                final out = File('$baseDir/scan_log.txt');
+                out.writeAsStringSync(b.toString());
+                await Share.shareXFiles([
+                  XFile(out.path, mimeType: 'text/plain'),
+                ], text: 'سجل الفحص');
+              } catch (_) {
+                m.showSnackBar(
+                  const SnackBar(
+                    content: Text('مفيش سجل لسه. شغّل الفحص الأول.'),
+                  ),
+                );
+              }
+            },
+          ),
+          IconButton(
+            tooltip: tr('مسح السجل'),
+            icon: const Icon(Icons.delete_outline),
+            onPressed: autoLogG.isEmpty
+                ? null
+                : () async {
+                    final ok = await showDialog<bool>(
+                      context: context,
+                      builder: (c) => AlertDialog(
+                        title: const Text('مسح السجل؟'),
+                        actions: [
+                          TextButton(
+                            onPressed: () => Navigator.pop(c, false),
+                            child: const Text('إلغاء'),
+                          ),
+                          FilledButton(
+                            onPressed: () => Navigator.pop(c, true),
+                            child: const Text('مسح'),
+                          ),
+                        ],
+                      ),
+                    );
+                    if (ok == true) {
+                      autoLogG.clear();
+                      _saveAutoLog();
+                      if (mounted) setState(() {});
+                    }
+                  },
+          ),
+        ],
+      ),
+      body: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 10, 12, 4),
+            child: Row(
+              children: [
+                Expanded(
+                  child: w.Text(
+                    tr(
+                      'النهارده: ${todayAll.length} سجل • $todayBad فيهم مشاكل',
+                    ),
+                  ),
+                ),
+                FilterChip(
+                  label: const Text('مشاكل بس'),
+                  selected: onlyBad,
+                  onSelected: (v) => setState(() => onlyBad = v),
+                ),
+              ],
+            ),
+          ),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            child: Row(
+              children: [
+                for (final k in const ['all', 'manual', 'auto', 'chain'])
+                  Padding(
+                    padding: const EdgeInsetsDirectional.only(end: 6),
+                    child: ChoiceChip(
+                      label: Text(k == 'all' ? 'الكل' : _kindLabel(k)),
+                      selected: kindF == k,
+                      onSelected: (_) => setState(() => kindF = k),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          Expanded(
+            child: list.isEmpty
+                ? const Center(child: Text('مفيش سجلات لسه.'))
+                : ListView.separated(
+                    itemCount: list.length,
+                    separatorBuilder: (_, __) => const Divider(height: 1),
+                    itemBuilder: (c, i) {
+                      final e = list[i];
+                      final d = today(e.t) ? '' : '${e.t.day}/${e.t.month}  ';
+                      return ListTile(
+                        leading: e.title.startsWith('▶')
+                            ? Icon(
+                                Icons.play_circle_outline,
+                                color: Theme.of(context)
+                                    .colorScheme
+                                    .onSurfaceVariant,
+                              )
+                            : (e.title.startsWith('⏹')
+                                  ? Icon(
+                                      Icons.stop_circle_outlined,
+                                      color: Theme.of(context)
+                                          .colorScheme
+                                          .onSurfaceVariant,
+                                    )
+                                  : Icon(
+                                      e.bad
+                                          ? Icons.warning_amber
+                                          : Icons.check_circle,
+                                      color: e.bad
+                                          ? _tone(context, kReviewTone)
+                                          : _tone(context, Colors.green),
+                                    )),
+                        title: w.Text(
+                          tr(e.title),
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        subtitle: w.Text(
+                          '$d${_hm(e.t)} • ${tr(e.tab == 'mach' ? 'إيصالات الدفع' : 'التقفيل')} • ${tr(_kindLabel(e.kind))}'
+                          '${e.text.isEmpty ? '' : '\n${tr(e.text)}'}',
+                        ),
+                        isThreeLine: e.text.isNotEmpty,
+                        trailing: e.payload != null
+                            ? const Icon(Icons.chevron_left)
+                            : null,
+                        onTap: e.payload == null
+                            ? null
+                            : () {
+                                Navigator.of(context).pop();
+                                requestOpenG(e.payload!);
+                              },
+                      );
+                    },
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 String todayToken() {
   final n = DateTime.now();
   return '${n.day}.${n.month}';
@@ -4554,11 +7765,11 @@ String _normAr(String s) => s
     .replaceAll('ى', 'ي')
     .toLowerCase();
 
-// ملف PDF تقفيل اسمه فيه تاريخ النهارده (بيقبل 5.11 / 05.11 / 5-11 / 5_11)
+// ملف PDF اسمه "نتيجة + تاريخ النهارده" (بيقبل 5.11 / 05.11 / 5-11 / 5_11)
 bool isTodayAlexPdf(String path) {
   final name = _normAr(baseName(path));
   if (!name.endsWith('.pdf')) return false;
-  if (!(name.contains('اسكندري') || name.contains('نتيج') || name.contains('تقفيل') || name.contains('اقفال'))) return false;
+  if (!name.contains('نتيجه') && !name.contains('ناتج')) return false;
   final n = DateTime.now();
   final re = RegExp('(?<!\\d)0?${n.day}[._\\- ]0?${n.month}(?!\\d)');
   return re.hasMatch(name);
@@ -4604,7 +7815,8 @@ class ReceiptItem {
   String? dupDecision; // 'keep' | 'drop' (قرارك بيتحفظ للمرة الجاية)
   int? dupOf; // رقم الماكينة اللي شبهه
   String? unusual; // إجمالي بعيد عن المعتاد (للمراجعة)
-  bool ignoredDoc; // صورة اتجاهلها التطبيق (شكلها إيصال دفع/مستند): بتدخل المراجعة
+  bool
+  ignoredDoc; // صورة اتجاهلها التطبيق (شكلها إيصال دفع/مستند): بتدخل المراجعة
   String? ign; // 'keep' | 'drop' قرارك في الصورة المتجاهلة
   bool dateOdd; // تاريخه مختلف عن أغلب الإيصالات
   String? dateMain; // التاريخ الأغلب
@@ -4612,7 +7824,9 @@ class ReceiptItem {
   int? txn; // عدد معاملات الباتش المقروء من إيصال الإقفال
   bool reprintSummary;
   bool missingBatchClosed;
-  List<double> cands = <double>[]; // مبالغ مقترحة من الإيصال (للاختيار في المراجعة)
+  List<double> cands =
+      <double>[]; // مبالغ مقترحة من الإيصال (للاختيار في المراجعة)
+  String? multiNote; // v97: كذا باتش في نفس الصورة
 
   ReceiptItem({
     required this.path,
@@ -4642,19 +7856,91 @@ class ReceiptItem {
     this.missingBatchClosed = false,
   }) : batches = batches ?? <double>[];
 
+  Map<String, dynamic> toJson() => {
+    'path': path,
+    'tid': tid,
+    'on': orderNum,
+    'row': row,
+    'unit': unitName,
+    'amt': amount,
+    'date': date,
+    'key': key,
+    'ok': ok,
+    'how': how,
+    'bat': batches,
+    'sfx': suffix,
+    'otid': origTid,
+    'conf': conflict,
+    'skip': skip,
+    'alt': alt,
+    'dup': dupSuspect,
+    'ux': userExcluded,
+    'dd': dupDecision,
+    'dof': dupOf,
+    'unu': unusual,
+    'igd': ignoredDoc,
+    'ign': ign,
+    'dodd': dateOdd,
+    'dmain': dateMain,
+    'dfix': dateFix,
+    'txn': txn,
+    'rep': reprintSummary,
+    'nobc': missingBatchClosed,
+    'cands': cands,
+    if (multiNote != null) 'mn': multiNote,
+  };
+
+  static ReceiptItem fromJson(Map m) {
+    final it = ReceiptItem(
+      path: (m['path'] as String?) ?? '',
+      tid: m['tid'] as String?,
+      orderNum: (m['on'] as num?)?.toInt(),
+      row: (m['row'] as num?)?.toInt(),
+      unitName: m['unit'] as String?,
+      amount: ((m['amt'] as num?) ?? 0).toDouble(),
+      date: m['date'] as String?,
+      key: (m['key'] as String?) ?? '',
+      ok: m['ok'] == true,
+      how: (m['how'] as String?) ?? 'none',
+      batches: ((m['bat'] as List?) ?? const [])
+          .map((e) => (e as num).toDouble())
+          .toList(),
+      suffix: (m['sfx'] as num?)?.toInt(),
+      origTid: m['otid'] as String?,
+      conflict: m['conf'] == true,
+      skip: m['skip'] == true,
+      alt: (m['alt'] as num?)?.toDouble(),
+      dupSuspect: m['dup'] == true,
+      userExcluded: m['ux'] == true,
+      dupDecision: m['dd'] as String?,
+      dupOf: (m['dof'] as num?)?.toInt(),
+      ignoredDoc: m['igd'] == true,
+      ign: m['ign'] as String?,
+      dateOdd: m['dodd'] == true,
+      reprintSummary: m['rep'] == true,
+      missingBatchClosed: m['nobc'] == true,
+    );
+    it.unusual = null; // v101: تنبيه المتوسط اتشال - النتايج القديمة المحفوظة مبتظهروش
+    it.dateMain = m['dmain'] as String?;
+    it.dateFix = m['dfix'] as String?;
+    it.txn = (m['txn'] as num?)?.toInt();
+    it.cands = ((m['cands'] as List?) ?? const [])
+        .map((e) => (e as num).toDouble())
+        .toList();
+    it.multiNote = m['mn'] as String?;
+    return it;
+  }
+
   // داخل في الإجماليات والـ PDF؟
   bool get counts => !skip && !dupSuspect && !userExcluded && !ignoredDoc;
 
   // الماكينة/الوحدة متحددة بطريقة مش مؤكدة (تلقائي / بالاسم فقط)
-  bool get weakId {
-    if (how == 'new-terminal') {
-      // Terminal ID اتقرا واضح: مش محتاج تأكيد إلا لو السجل شاكك في الماكينة (Merchant ID مش مطابق / مش مقروء)
-      final t = tid;
-      final mr = t == null ? null : machineByTid(t);
-      return mr == null || mr.flag.isNotEmpty;
-    }
-    return !(how == 'terminal' || how == 'fuzzy' || how == 'manual' || how == 'extra-batch');
-  }
+  bool get weakId =>
+      !(how == 'terminal' ||
+          how == 'new-terminal' ||
+          how == 'fuzzy' ||
+          how == 'manual' ||
+          how == 'extra-batch');
 
   bool get needsReview =>
       ignoredDoc ||
@@ -4671,23 +7957,436 @@ class ReceiptItem {
               weakId));
 }
 
+// ───────────────────── نتايج قايمة التقفيل (بتفضل محفوظة حتى لو قفلت التطبيق) ─────────────────────
+final String closingStatePath = '$baseDir/.app_closing.json';
+
+// لو true: الإكسيل / الـ PDF مش بيتعملوا لحد ما كل الإيصالات اللي محتاجة مراجعة (باتش غلط، ماكينة أو مبلغ
+// مش متحدد، مشكوك فيه...) تتصحح. غيّر أي واحدة لـ false لو عايز الملف ده يتعمل في كل الأحوال.
+const bool kHoldExcelUntilReviewed = true;
+const bool kHoldPdfUntilReviewed = true;
+
+void saveClosingState({
+  required List<ReceiptItem> items,
+  required List<int> missing,
+  required List<String> warnings,
+  required List<String> excludedPay,
+  required String sourceNote,
+}) {
+  try {
+    if (items.isEmpty)
+      return; // ما نمسحش آخر نتيجة محفوظة بقايمة فاضية
+    final tmp = File('$closingStatePath.tmp')..createSync(recursive: true);
+    tmp.writeAsStringSync(
+      jsonEncode({
+        'v': 1,
+        'items': items.map((e) => e.toJson()).toList(),
+        'missing': missing,
+        'warnings': warnings,
+        'excludedPay': excludedPay,
+        'sourceNote': sourceNote,
+        'ts': DateTime.now().millisecondsSinceEpoch,
+      }),
+    );
+    tmp.renameSync(
+      closingStatePath,
+    ); // كتابة آمنة: لو التطبيق اتقفل في النص الملف القديم يفضل سليم
+  } catch (_) {}
+}
+
+Map<String, dynamic>? loadClosingState() {
+  try {
+    final f = File(closingStatePath);
+    if (!f.existsSync()) return null;
+    return Map<String, dynamic>.from(jsonDecode(f.readAsStringSync()) as Map);
+  } catch (_) {
+    return null;
+  }
+}
+
+void deleteClosingState() {
+  try {
+    final f = File(closingStatePath);
+    if (f.existsSync()) f.deleteSync();
+  } catch (_) {}
+}
+
+// Repeated scans reuse the selected output. Never overwrite an existing PDF.
+Map<String, dynamic> _pdfRecords() {
+  try {
+    return Map<String, dynamic>.from(
+      jsonDecode(File('$baseDir/.pdf_outputs.json').readAsStringSync()),
+    );
+  } catch (_) {
+    return {};
+  }
+}
+
+List<ReceiptItem> mergeReviewedReceipts(
+  List<ReceiptItem> fresh,
+  List<ReceiptItem> previous,
+) {
+  final result = List<ReceiptItem>.from(fresh);
+  for (final old in previous) {
+    if (!File(old.path).existsSync()) continue;
+    if (result.any(
+      (x) =>
+          (old.key.isNotEmpty && x.key == old.key) ||
+          sourceIdentity(x.path) == sourceIdentity(old.path),
+    ))
+      continue;
+    result.add(old);
+  }
+  return result;
+}
+
+String pdfInputSignature(List<ReceiptItem> items) {
+  for (final r in items) {
+    pdfImageSelection(r.path);
+  }
+  final rows = [
+    for (final r in items)
+      jsonEncode({
+        'image': sourceIdentity(r.path),
+        'imageModified': File(r.path)
+            .statSync()
+            .modified
+            .microsecondsSinceEpoch,
+        'amount': r.amount,
+        'machine': r.tid,
+        'date': r.date,
+        'crop': cropRecord(r.path),
+        'selected': [
+          for (final p in pdfImageSelection(r.path).pages)
+            [p, sourceIdentity(p)],
+        ],
+        'choiceRequired': pdfImageSelection(r.path).needsChoice,
+        'legacy': cropNeedsReview(r.path),
+        'merge': mergeOf(r.path),
+      }),
+  ]..sort();
+  return jsonEncode({
+    'algorithm': kCropVersion,
+    'imagePolicy': 'manual-only-v1',
+    'rows': rows,
+  });
+}
+
+String? reusablePdf(String logical, String input) {
+  final record = _pdfRecords()[logical];
+  if (record is Map &&
+      record['input'] == input &&
+      record['path'] == logical &&
+      record['policy'] == 'manual-only-v1' &&
+      File(logical).existsSync() &&
+      record['outputIdentity'] == sourceIdentity(logical) &&
+      record['outputModified'] ==
+          File(logical).statSync().modified.microsecondsSinceEpoch)
+    return record['path'];
+  return null;
+}
+
+bool recordPdf(String logical, String input, String selected) {
+  try {
+    final records = _pdfRecords();
+    records[logical] = {
+      'input': input,
+      'path': selected,
+      'policy': 'manual-only-v1',
+      'outputIdentity': sourceIdentity(selected),
+      'outputModified': File(selected)
+          .statSync()
+          .modified
+          .microsecondsSinceEpoch,
+    };
+    final f = File('$baseDir/.pdf_outputs.json.tmp')
+      ..createSync(recursive: true);
+    f.writeAsStringSync(jsonEncode(records), flush: true);
+    f.renameSync('$baseDir/.pdf_outputs.json');
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+final Map<String, Future<void>> _pdfWriteLocks = {};
+final Map<String, List<String>> pdfCleanupWarnings = {};
+Future<T> _withPdfWriteLock<T>(String logical, Future<T> Function() run) async {
+  final previous = _pdfWriteLocks[logical] ?? Future<void>.value();
+  final done = Completer<void>();
+  _pdfWriteLocks[logical] = done.future;
+  try {
+    await previous;
+    return await run();
+  } finally {
+    done.complete();
+    if (identical(_pdfWriteLocks[logical], done.future))
+      _pdfWriteLocks.remove(logical);
+  }
+}
+
+void cleanupOldReportVersions(String logical) {
+  final failures = <String>[];
+  final name = baseName(logical);
+  if (!File(logical).existsSync() || !_hasPdfHeader(File(logical))) return;
+  if (_isAppReportName(name) &&
+      !RegExp(r'_v\d+\.pdf$', caseSensitive: false).hasMatch(name)) {
+    final stem = name.substring(0, name.length - 4);
+    final family = RegExp(
+      '^${RegExp.escape(stem)}_v[1-9][0-9]*\\.pdf\$',
+      caseSensitive: false,
+    );
+    try {
+      for (final f in File(
+        logical,
+      ).parent.listSync(followLinks: false).whereType<File>()) {
+        if (!family.hasMatch(baseName(f.path))) continue;
+        try {
+          f.deleteSync();
+        } catch (_) {
+          failures.add(baseName(f.path));
+        }
+      }
+    } catch (_) {
+      failures.add('تعذّر فحص النسخ القديمة');
+    }
+  }
+  pdfCleanupWarnings[logical] = failures;
+}
+
+String commitReceiptPdfBytes(
+  String logical,
+  Uint8List bytes,
+  String input, {
+  bool Function()? stillCurrent,
+}) {
+  if (bytes.length < 12 ||
+      ascii.decode(bytes.sublist(0, 5), allowInvalid: true) != '%PDF-' ||
+      !ascii
+          .decode(
+            bytes.sublist(math.max(0, bytes.length - 40)),
+            allowInvalid: true,
+          )
+          .contains('%%EOF')) {
+    throw StateError('ملف PDF الجديد غير مكتمل. آخر ملف ناجح ما اتغيّرش.');
+  }
+  final output = File(logical);
+  output.parent.createSync(recursive: true);
+  final tag = '${DateTime.now().microsecondsSinceEpoch}_${++_manualScanSerial}';
+  final temp = File('${output.parent.path}/.${baseName(logical)}.part.$tag');
+  final backup = File(
+    '${output.parent.path}/.${baseName(logical)}.previous.$tag',
+  );
+  var replaced = false, success = false;
+  try {
+    temp.writeAsBytesSync(bytes, flush: true);
+    if (output.existsSync()) output.copySync(backup.path);
+    if (stillCurrent != null && !stillCurrent()) {
+      throw StateError(
+        'اختيارات المراجعة اتغيّرت أثناء تجهيز الـ PDF. أعد التجهيز؛ آخر ملف ناجح محفوظ.',
+      );
+    }
+    temp.renameSync(logical);
+    replaced = true;
+    if (!recordPdf(logical, input, logical)) {
+      throw FileSystemException('تعذّر حفظ سجل نتيجة الـ PDF', logical);
+    }
+    success = true;
+  } catch (e) {
+    if (backup.existsSync()) {
+      try {
+        backup.copySync(logical);
+      } catch (_) {
+        throw FileSystemException(
+          'تعذّر الاستبدال. آخر نسخة ناجحة محفوظة هنا',
+          backup.path,
+        );
+      }
+    } else if (replaced) {
+      try {
+        output.deleteSync();
+      } catch (_) {}
+    }
+    rethrow;
+  } finally {
+    try {
+      if (temp.existsSync()) temp.deleteSync();
+    } catch (_) {}
+    if (success || !replaced) {
+      try {
+        if (backup.existsSync()) backup.deleteSync();
+      } catch (_) {}
+    }
+  }
+  cleanupOldReportVersions(logical);
+  return logical;
+}
+
+Future<String?> buildReceiptPdf(
+  List<ReceiptItem> items,
+  File out, {
+  void Function(int)? onProgress,
+}) => _withPdfWriteLock(out.path, () async {
+  var pageNo = 0;
+  final logical = out.path, input = pdfInputSignature(items);
+  for (final r in items) {
+    selectedPdfPages(r.path);
+  }
+  final reused = reusablePdf(logical, input);
+  if (reused != null) {
+    cleanupOldReportVersions(logical);
+    return reused;
+  }
+  final pdf = pw.Document();
+  var pages = 0;
+  // الصور المضمومة: الصورة المضيفة بتاخدها جنبها في نفس الصفحة، والمضمومة مبتطلعش صفحة لوحدها
+  final mergeMap = {for (final r in items) baseName(r.path): mergeOf(r.path)};
+  final byBase = <String, ReceiptItem>{
+    for (final x in items) baseName(x.path): x,
+  };
+  final mergedOf = <String, List<ReceiptItem>>{};
+  final hidden = <String>{};
+  for (final r in items) {
+    final names = mergeMap[baseName(r.path)];
+    if (names == null) continue;
+    for (final nm in names) {
+      final m = byBase[nm.toString()];
+      if (m == null || identical(m, r)) continue;
+      (mergedOf[baseName(r.path)] ??= <ReceiptItem>[]).add(m);
+      hidden.add(nm.toString());
+    }
+  }
+  hidden.removeAll(mergedOf.keys); // مضيف مبيتخبّاش (يمنع الدوران)
+  Future<List<String>> pagesOf(String path) async => selectedPdfPages(path);
+
+  for (final r in items) {
+    pageNo++;
+    onProgress?.call(pageNo);
+    if (hidden.contains(baseName(r.path))) continue;
+    if (!File(r.path).existsSync()) continue;
+    var srcs = selectedPdfPages(r.path);
+    for (final mi in mergedOf[baseName(r.path)] ?? const <ReceiptItem>[]) {
+      if (File(mi.path).existsSync())
+        srcs = [...srcs, ...await pagesOf(mi.path)];
+    }
+    // أكتر من باتش في نفس الصورة: صفحة واحدة والباتشات جنب بعض (شمال ليمين زي ما هما في الصورة)
+    if (srcs.length > 1) {
+      try {
+        final ims = <pw.MemoryImage>[];
+        final dims = <List<int>>[];
+        for (final p in srcs) {
+          final b = File(p).readAsBytesSync();
+          final d = _jpegSize(b);
+          if (d == null) throw Exception('not jpeg');
+          ims.add(pw.MemoryImage(b));
+          dims.add(d);
+        }
+        const mg = 6.0, gap = 8.0;
+        final n = ims.length;
+        final pageW = 420.0 + 140.0 * (n - 1);
+        final contentW = pageW - 2 * mg - gap * (n - 1);
+        final sumW = dims.fold<int>(0, (a, d) => a + d[0]);
+        final k = contentW / sumW;
+        final maxH = dims.map((d) => d[1] * k).reduce((a, b) => a > b ? a : b);
+        pdf.addPage(
+          pw.Page(
+            pageFormat: PdfPageFormat(pageW, maxH + 2 * mg),
+            margin: const pw.EdgeInsets.all(mg),
+            build: (pw.Context ctx) => pw.Directionality(
+              textDirection: pw.TextDirection.ltr,
+              child: pw.Row(
+                crossAxisAlignment: pw.CrossAxisAlignment.start,
+                children: [
+                  for (var i = 0; i < n; i++) ...[
+                    if (i > 0) pw.SizedBox(width: gap),
+                    pw.SizedBox(
+                      width: dims[i][0] * k,
+                      height: dims[i][1] * k,
+                      child: pw.Image(ims[i], fit: pw.BoxFit.fill),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        );
+        pages++;
+        continue;
+      } catch (_) {
+        // لو فشل التركيب نرجع للطريقة القديمة: صفحة لكل باتش
+      }
+    }
+    for (final p in srcs) {
+      try {
+        final bytes = File(p).readAsBytesSync();
+        final imgWidget = pw.MemoryImage(bytes);
+        final sz = kFitPageToReceipt ? _jpegSize(bytes) : null;
+        if (sz != null) {
+          // صفحة بنسبة الباتش نفسه: العرض ثابت والارتفاع على قد الصورة
+          const pageW = 420.0, mg = 6.0;
+          final pageH = (pageW - 2 * mg) * sz[1] / sz[0] + 2 * mg;
+          pdf.addPage(
+            pw.Page(
+              pageFormat: PdfPageFormat(pageW, pageH),
+              margin: const pw.EdgeInsets.all(mg),
+              build: (pw.Context ctx) =>
+                  pw.Center(child: pw.Image(imgWidget, fit: pw.BoxFit.contain)),
+            ),
+          );
+        } else {
+          pdf.addPage(
+            pw.Page(
+              pageFormat: PdfPageFormat.a4,
+              margin: const pw.EdgeInsets.all(20),
+              build: (pw.Context ctx) =>
+                  pw.Center(child: pw.Image(imgWidget, fit: pw.BoxFit.contain)),
+            ),
+          );
+        }
+        pages++;
+      } catch (e) {
+        throw StateError(
+          'تعذّر إضافة صورة إلى الـ PDF: ${baseName(p)}. آخر نتيجة ناجحة محفوظة.',
+        );
+      }
+    }
+  }
+  if (pages == 0) return null;
+  final bytes = await pdf.save();
+  return commitReceiptPdfBytes(
+    logical,
+    bytes,
+    input,
+    stillCurrent: () => pdfInputSignature(items) == input,
+  );
+});
+
 // ───────────────────── التصحيحات اليدوية (بتفضل محفوظة) ─────────────────────
 final String fixPath = '$baseDir/.app_fix.json';
 
 Map<String, dynamic> loadFixes() {
   try {
-    return Map<String, dynamic>.from(jsonDecode(File(fixPath).readAsStringSync()) as Map);
+    return Map<String, dynamic>.from(
+      jsonDecode(File(fixPath).readAsStringSync()) as Map,
+    );
   } catch (_) {
     return <String, dynamic>{};
   }
 }
 
 void saveFix(ReceiptItem item) {
-  if (item.key.isEmpty) return;
+  if (item.key.isEmpty) {
+    try {
+      item.key = '${baseName(item.path)}:${File(item.path).lengthSync()}';
+    } catch (_) {
+      return;
+    }
+  }
   try {
     final m = loadFixes();
-    m[item.key] = {
+    final record = <String, dynamic>{
       'val': item.amount,
+      'cands': item.cands,
+      'alt': item.alt,
       'tid': item.tid,
       if (item.dupDecision != null) 'dup': item.dupDecision,
       if (item.ign != null) 'ign': item.ign,
@@ -4695,10 +8394,60 @@ void saveFix(ReceiptItem item) {
       'rep': item.reprintSummary,
       'nobc': item.missingBatchClosed,
     };
-    File(fixPath)
-      ..createSync(recursive: true)
-      ..writeAsStringSync(jsonEncode(m));
+    m[item.key] = record;
+    try {
+      m['${baseName(item.path)}:${File(item.path).lengthSync()}'] = record;
+    } catch (_) {}
+    final identity = sourceIdentity(item.path);
+    if (identity.isNotEmpty) m['image:$identity'] = record;
+    final out = File('$fixPath.tmp')..createSync(recursive: true);
+    out.writeAsStringSync(jsonEncode(m));
+    out.renameSync(fixPath);
   } catch (_) {}
+}
+
+void applyReceiptFix(ReceiptItem item, Map<String, dynamic> fixes, String key) {
+  final fx = fixes[key] ?? fixes['image:${sourceIdentity(item.path)}'];
+  if (fx is Map) {
+    final v = fx['val'];
+    if (v is num && v > 0) {
+      if ((round2(v.toDouble()) - item.amount).abs() >= 0.005) {
+        item.multiNote = null;
+      }
+      item.amount = round2(v.toDouble());
+      item.batches = [item.amount];
+    }
+    final ft = fx['tid'];
+    if (ft is String && terminals.containsKey(ft)) {
+      final t = tidAlias[ft] ?? ft;
+      final info = terminals[t]!;
+      item.tid = t;
+      item.orderNum = info.orderNum;
+      item.row = info.excelRow;
+      item.unitName = info.unitName;
+    }
+    item.ok = true;
+    if (fx['cands'] is List)
+      item.cands = [
+        for (final c in fx['cands'])
+          if (c is num) c.toDouble(),
+      ];
+    item.alt = (fx['alt'] as num?)?.toDouble();
+    item.how = 'manual';
+    final dd = fx['dup'];
+    if (dd is String) item.dupDecision = dd;
+    final ig = fx['ign'];
+    if (ig is String) item.ign = ig;
+    final fd = fx['date'];
+    if (fd is String) {
+      item.date = fd;
+      item.dateFix = fd;
+    }
+    if (fx['rep'] == true || fx['rep'] == false)
+      item.reprintSummary = fx['rep'];
+    if (fx['nobc'] == true || fx['nobc'] == false)
+      item.missingBatchClosed = fx['nobc'];
+  }
 }
 
 // صورة كان التطبيق متجاهلها: ادخلها كباتش (هتكمّل المبلغ والماكينة بإيدك)
@@ -4720,8 +8469,14 @@ void keepIgnored(ReceiptItem it) {
 // احتساب إيصال (مشكوك أو مستبعد) كباتش إضافي للماكينة
 void keepAsExtraBatch(ReceiptItem it, List<ReceiptItem> all) {
   var k = 2;
-  bool used(int n) => all.any((x) =>
-      !identical(x, it) && !x.skip && x.counts && x.orderNum == it.orderNum && (x.suffix ?? 1) == n);
+  bool used(int n) => all.any(
+    (x) =>
+        !identical(x, it) &&
+        !x.skip &&
+        x.counts &&
+        x.orderNum == it.orderNum &&
+        (x.suffix ?? 1) == n,
+  );
   while (used(k)) {
     k++;
   }
@@ -4762,24 +8517,8 @@ void checkUnusual(List<ReceiptItem> items, String reportDate) {
         today[r.orderNum!] = (today[r.orderNum!] ?? 0) + r.amount;
       }
     }
-    for (final e in today.entries) {
-      final prev = <double>[];
-      hist.forEach((d, m) {
-        if (d == reportDate) return;
-        final v = m['${e.key}'];
-        if (v is num && v > 0) prev.add(v.toDouble());
-      });
-      if (prev.length < 3) continue;
-      final avg = prev.reduce((a, b) => a + b) / prev.length;
-      if (avg < 1) continue;
-      if (e.value > avg * 2.5 || e.value < avg / 2.5) {
-        final msg = 'إجمالي ماكينة ${e.key} (${e.value.toStringAsFixed(2)}) بعيد عن متوسط '
-            'الأيام اللي فاتت (${avg.toStringAsFixed(0)}) - اتأكد من المبلغ';
-        for (final r in items) {
-          if (r.orderNum == e.key && r.how != 'manual') r.unusual = msg;
-        }
-      }
-    }
+    // v101: تنبيه «إجمالي الماكينة بعيد عن متوسط الأيام اللي فاتت» (أكتر أو أقل) اتشال بطلب أحمد.
+    // مبقاش بيتحسب ولا بيظهر في إشعار/نتيجة/تقرير، ومش بيأثر على ⚠️. التاريخ بس بيتسجل زي ما كان.
     if (reportDate != 'اليوم') {
       hist[reportDate] = {for (final e in today.entries) '${e.key}': e.value};
       while (hist.length > 30) {
@@ -4791,18 +8530,16 @@ void checkUnusual(List<ReceiptItem> items, String reportDate) {
   } catch (_) {}
 }
 
-
-// ───────── العد السريع: صور الصفحات الأصلية (JPEG) من الـ PDF الممسوح + عدّ بالهيكل ─────────
-bool _loadFast() {
-  try {
-    return _readCfg()['fastCount'] != false;
-  } catch (_) {
-    return true;
-  }
-}
-
 // ⚡ عدّ متوازي (تجريبي): عدد الصفحات اللي بتتقرا مع بعض (recognizer لكل صفحة)
 const int _kParWorkers = 2;
+// 3 قرّايين بدل 2 (اختياري - مقفول افتراضياً): أسرع على الموبايلات القوية بس بياخد ذاكرة أكتر
+bool par3Count = _loadBoolCfg('par3Count', false);
+void setPar3Count(bool v) {
+  par3Count = v;
+  _saveCfgKey('par3Count', v);
+}
+
+int get _parWorkers => par3Count ? 3 : _kParWorkers;
 
 // ───────── طرق العد (بتتحكم فيها من قايمة "طرق العد" في الشاشة) ─────────
 int _loadIntCfg(String k, int d, int lo, int hi) {
@@ -4830,7 +8567,12 @@ void _saveCfgKey(String k, Object v) {
 }
 
 // محرك العد: 0 = سريع متوازي (الأسرع - الافتراضي) • 1 = سريع عادي • 2 = دقيق (raster + شرائح، الأبطأ)
-int countEngine = _loadIntCfg('countEngine', 0, 0, 1); // الدقيق (2) اتشال من الاختيارات: أبطأ ونتيجته غلط
+int countEngine = _loadIntCfg(
+  'countEngine',
+  0,
+  0,
+  1,
+); // الدقيق (2) اتشال من الاختيارات: أبطأ ونتيجته غلط
 bool get fastCount => countEngine != 2;
 bool get parallelCount => countEngine == 0;
 void setCountEngine(int e) {
@@ -4838,7 +8580,7 @@ void setCountEngine(int e) {
   _saveCfgKey('countEngine', e);
 }
 
-// الطريقة اللي منها العدد المعروض: 3 = تسلسل رأسي (الأساسية) • 2 = علامات الدفع بس • 1 = أكبر علامة
+// الطريقة اللي منها العدد المعروض: 3 = تسلسل رأسي (الأساسية والافتراضية) • 2 = علامات الدفع بس • 1 = أكبر علامة
 int countMethod = _loadIntCfg('countMethod', 3, 1, 3);
 void setCountMethod(int m) {
   countMethod = m;
@@ -4846,6 +8588,7 @@ void setCountMethod(int m) {
 }
 
 // إعادة فحص الصفحات المشكوك فيها (إزالة الخط الأحمر + عدّ المستطيلات)
+// الافتراضي شغال: بيشتغل بس على الصفحات اللي طرق العد اختلفت فيها، فالملف السليم مبيعملش أي قراءة زيادة
 bool redFixCount = _loadBoolCfg('redFixCount', true);
 void setRedFixCount(bool v) {
   redFixCount = v;
@@ -4853,6 +8596,7 @@ void setRedFixCount(bool v) {
 }
 
 // حماية الزيادة: صفحة كاملة (مش آخر صفحة) عددها أكتر من باقي الصفحات بواحد والعلامات متفقة على العدد الأقل = الزيادة قراءة مكررة
+// الافتراضي شغال: حسابات بس على أرقام موجودة أصلاً، من غير أي OCR زيادة
 bool consensusGuard = _loadBoolCfg('consensusGuard', true);
 void setConsensusGuard(bool v) {
   consensusGuard = v;
@@ -4866,6 +8610,21 @@ void resetCountDefaults() {
   setConsensusGuard(true);
   dualCount = false;
   _saveCfgKey('dualCount', false);
+  setPar3Count(false);
+}
+
+// ترقية لمرة واحدة (countFixV2): الافتراضيات الأدق بتتفعّل حتى لو كانت القيم القديمة محفوظة من نسخة أقدم.
+// لو المستخدم غيّر أي قيمة منهم بعد كده، اختياره بيتفضل محفوظ عادي.
+void migrateCountDefaultsV2() {
+  try {
+    final m = _readCfg();
+    if (m['countFixV2'] == true) return;
+    m['countMethod'] = 3;
+    m['redFixCount'] = true;
+    m['consensusGuard'] = true;
+    m['countFixV2'] = true;
+    _writeCfg(m);
+  } catch (_) {}
 }
 
 bool _loadDual() {
@@ -4876,33 +8635,11 @@ bool _loadDual() {
   }
 }
 
-// ⚡ العد المتوازي: الديفولت شغال (الأسرع). مستقل تماماً عن التدقيق المزدوج.
-bool _loadPar() {
-  try {
-    return _readCfg()['parallelCount'] != false;
-  } catch (_) {
-    return true;
-  }
-}
-
-
-
 // التدقيق المزدوج (اختياري، أبطأ شوية): قراءة تانية بصورة محسّنة لآخر صفحة في كل ملف (والصفحات المشكوك فيها)
 bool dualCount = _loadDual();
 
-void toggleDualCount() {
-  dualCount = !dualCount;
-  try {
-    final m = _readCfg();
-    m['dualCount'] = dualCount;
-    _writeCfg(m);
-  } catch (_) {}
-}
-
-
 // ⚠️ لازم تتنده من دالة top-level: لو Isolate.run اتكتبت جوه ميثود في الـ State، الـ closure بتشيل معاها
 // الـ context كله (MResult + TextEditingController...) فالإرسال بيفشل والعد السريع بيقع على الطريقة البطيئة.
-Future<List<List<int>>> _pdfJpegRangesAsync(Uint8List b) => Isolate.run(() => _pdfJpegRanges(b));
 
 // بيطلّع صور الصفحات (JPEG) جاهزة من PDF ممسوح (CamScanner وغيره): من غير raster ولا PNG
 List<List<int>> _pdfJpegRanges(Uint8List b) {
@@ -4939,12 +8676,520 @@ List<List<int>> _pdfJpegRanges(Uint8List b) {
     while (en > st && (b[en - 1] == 10 || b[en - 1] == 13 || b[en - 1] == 32)) {
       en--;
     }
-    if (en - st > 20000 && b[st] == 0xFF && b[st + 1] == 0xD8 && b[en - 2] == 0xFF && b[en - 1] == 0xD9) {
+    if (en - st > 20000 &&
+        b[st] == 0xFF &&
+        b[st + 1] == 0xD8 &&
+        b[en - 2] == 0xFF &&
+        b[en - 1] == 0xD9) {
       out.add([st, en]);
     }
     pos = e + 9;
   }
   return out;
+}
+
+// ───────── خريطة صفحات الـ PDF: صورة JPEG لكل صفحة بترتيب الصفحات الحقيقي ─────────
+// بنقرا شجرة الصفحات (/Pages → /Kids) وموارد كل صفحة (/XObject) علشان نعرف صورة كل صفحة بالظبط.
+// لو الملف مضغوط بطريقة مش بنقراها (Object Streams) بنرجّع mapped=false وبيتستخدم الطريقة القديمة.
+
+class A2RPdfPageMap {
+  /// عدد الصفحات الحقيقي (0 = مش معروف)
+  final int pageCount;
+
+  /// لكل صفحة (بترتيب الصفحات): [بداية, نهاية] صورة الـ JPEG جوه الملف، أو null = الصفحة محتاجة تحويل (render)
+  final List<List<int>?> pages;
+
+  /// دوران كل صفحة (/Rotate)
+  final List<int> rotate;
+
+  /// true = الصفحات اتعرفت من شجرة الصفحات
+  final bool mapped;
+  A2RPdfPageMap(this.pageCount, this.pages, this.rotate, this.mapped);
+}
+
+class _PObj {
+  final String dict;
+  final int sStart, sEnd; // -1 لو مفيش stream
+  _PObj(this.dict, this.sStart, this.sEnd);
+}
+
+bool _pdWs(int c) => c == 32 || c == 10 || c == 13 || c == 9 || c == 12 || c == 0;
+bool _pdDigit(int c) => c >= 48 && c <= 57;
+
+int _pdFind(Uint8List b, List<int> p, int from, [int? limit]) {
+  final n = (limit ?? b.length) - p.length;
+  for (var i = from; i <= n; i++) {
+    if (b[i] != p[0]) continue;
+    var ok = true;
+    for (var j = 1; j < p.length; j++) {
+      if (b[i + j] != p[j]) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) return i;
+  }
+  return -1;
+}
+
+final List<int> _kObj = 'obj'.codeUnits;
+final List<int> _kEndstream = 'endstream'.codeUnits;
+final List<int> _kEndobj = 'endobj'.codeUnits;
+
+/// نهاية القاموس << ... >> اللي بيبدأ عند [i] (بيتعامل مع القواميس المتداخلة والنصوص بين أقواس)
+int _pdDictEnd(Uint8List b, int i) {
+  var depth = 0;
+  var k = i;
+  while (k < b.length - 1) {
+    final c = b[k];
+    if (c == 40) {
+      // ( نص )
+      var par = 1;
+      k++;
+      while (k < b.length && par > 0) {
+        if (b[k] == 92) {
+          k += 2;
+          continue;
+        }
+        if (b[k] == 40) par++;
+        if (b[k] == 41) par--;
+        k++;
+      }
+      continue;
+    }
+    if (c == 60 && b[k + 1] == 60) {
+      depth++;
+      k += 2;
+      continue;
+    }
+    if (c == 62 && b[k + 1] == 62) {
+      depth--;
+      k += 2;
+      if (depth == 0) return k;
+      continue;
+    }
+    k++;
+  }
+  return -1;
+}
+
+/// كل الكائنات (رقم → قاموس + مكان الـ stream). null لو الملف مش مفهوم
+Map<int, _PObj>? _pdObjects(Uint8List b) {
+  final objs = <int, _PObj>{};
+  var pos = 0;
+  while (true) {
+    final o = _pdFind(b, _kObj, pos);
+    if (o < 0) break;
+    pos = o + 3;
+    // لازم "N G obj" ومش "endobj"
+    if (o >= 3 &&
+        b[o - 1] == 100 &&
+        b[o - 2] == 110 &&
+        b[o - 3] == 101) {
+      continue; // endobj
+    }
+    if (o + 3 < b.length && !(_pdWs(b[o + 3]) || b[o + 3] == 60 || b[o + 3] == 91)) {
+      continue;
+    }
+    var k = o - 1;
+    if (k < 0 || !_pdWs(b[k])) continue;
+    while (k >= 0 && _pdWs(b[k])) {
+      k--;
+    }
+    if (k < 0 || !_pdDigit(b[k])) continue;
+    while (k >= 0 && _pdDigit(b[k])) {
+      k--;
+    }
+    if (k < 0 || !_pdWs(b[k])) continue;
+    while (k >= 0 && _pdWs(b[k])) {
+      k--;
+    }
+    if (k < 0 || !_pdDigit(b[k])) continue;
+    final numEnd = k + 1;
+    while (k >= 0 && _pdDigit(b[k])) {
+      k--;
+    }
+    if (k >= 0 && !(_pdWs(b[k]) || b[k] == 62 || b[k] == 41 || b[k] == 93)) {
+      continue;
+    }
+    final num = int.parse(String.fromCharCodes(b, k + 1, numEnd));
+    var d = o + 3;
+    while (d < b.length && _pdWs(b[d])) {
+      d++;
+    }
+    if (d + 1 >= b.length || b[d] != 60 || b[d + 1] != 60) {
+      // كائن مش قاموس (رقم/مصفوفة): نسجّله فاضي
+      final eo = _pdFind(b, _kEndobj, d);
+      objs[num] = _PObj('', -1, -1);
+      if (eo < 0) break;
+      pos = eo + 6;
+      continue;
+    }
+    final de = _pdDictEnd(b, d);
+    if (de < 0) return null;
+    final dict = String.fromCharCodes(b, d, de);
+    var s = de;
+    while (s < b.length && _pdWs(b[s])) {
+      s++;
+    }
+    var sStart = -1, sEnd = -1;
+    if (s + 6 <= b.length &&
+        b[s] == 115 &&
+        b[s + 1] == 116 &&
+        b[s + 2] == 114 &&
+        b[s + 3] == 101 &&
+        b[s + 4] == 97 &&
+        b[s + 5] == 109) {
+      var st = s + 6;
+      if (st < b.length && b[st] == 13) st++;
+      if (st < b.length && b[st] == 10) st++;
+      // بنتخطّى البيانات بالطول المكتوب لو صح (علشان بايتات جوه الصورة متتقراش كأنها كائن)
+      var e = -1;
+      final lm = RegExp(r'/Length\s+(\d+)(?!\d)(?!\s+\d+\s+R)').firstMatch(dict);
+      if (lm != null) {
+        final len = int.parse(lm.group(1)!);
+        var q = st + len;
+        if (q <= b.length) {
+          while (q < b.length && _pdWs(b[q])) {
+            q++;
+          }
+          if (_pdFind(b, _kEndstream, q, q + 9 <= b.length ? q + 9 : b.length) == q) {
+            e = q;
+          }
+        }
+      }
+      if (e < 0) e = _pdFind(b, _kEndstream, st);
+      if (e < 0) return null;
+      // نفس حدود الطريقة القديمة (_pdfJpegRanges): أول endstream بعد البداية، ونشيل المسافات
+      final eOld = _pdFind(b, _kEndstream, st);
+      var en = eOld;
+      while (en > st && (b[en - 1] == 10 || b[en - 1] == 13 || b[en - 1] == 32)) {
+        en--;
+      }
+      sStart = st;
+      sEnd = en;
+      pos = e + 9;
+    } else {
+      pos = s;
+    }
+    objs[num] = _PObj(dict, sStart, sEnd); // تحديث لاحق لنفس الرقم بيكسب
+  }
+  // كائنات جوه Object Streams (PDF 1.5+ مضغوط): القواميس بس (الصور دايماً برا)
+  final inner = <int, _PObj>{};
+  for (final o in objs.values) {
+    if (o.sStart < 0 || !_pdIsType(o.dict, 'ObjStm')) continue;
+    if (!o.dict.contains('/FlateDecode')) continue;
+    if (o.dict.contains('/DecodeParms')) continue;
+    final nM = RegExp(r'/N\s+(\d+)').firstMatch(o.dict);
+    final fM = RegExp(r'/First\s+(\d+)').firstMatch(o.dict);
+    if (nM == null || fM == null) continue;
+    List<int> raw;
+    try {
+      raw = zlib.decode(Uint8List.sublistView(b, o.sStart, o.sEnd));
+    } catch (_) {
+      continue;
+    }
+    final n = int.parse(nM.group(1)!);
+    final first = int.parse(fM.group(1)!);
+    if (first > raw.length) continue;
+    final head = String.fromCharCodes(raw, 0, first).trim().split(RegExp(r'\s+'));
+    if (head.length < n * 2) continue;
+    for (var k = 0; k < n; k++) {
+      final on = int.tryParse(head[2 * k]);
+      final off = int.tryParse(head[2 * k + 1]);
+      if (on == null || off == null) continue;
+      final st = first + off;
+      final en = k + 1 < n ? first + (int.tryParse(head[2 * k + 3]) ?? 0) : raw.length;
+      if (st < 0 || en > raw.length || en <= st) continue;
+      inner[on] = _PObj(String.fromCharCodes(raw, st, en).trim(), -1, -1);
+    }
+  }
+  inner.forEach((k, v) {
+    objs.putIfAbsent(k, () => v);
+  });
+  return objs;
+}
+
+final RegExp _pdRef = RegExp(r'(\d+)\s+(\d+)\s+R');
+
+/// قيمة مفتاح في قاموس: ref أو قاموس داخلي (نص) أو null
+String? _pdVal(String dict, String key) {
+  final m = RegExp('${RegExp.escape(key)}(?![A-Za-z])\\s*').firstMatch(dict);
+  if (m == null) return null;
+  final rest = dict.substring(m.end);
+  final r = RegExp(r'^(\d+)\s+(\d+)\s+R').firstMatch(rest);
+  if (r != null) return 'ref:${r.group(1)}';
+  if (rest.startsWith('<<')) {
+    final bb = Uint8List.fromList(rest.codeUnits.map((c) => c & 0xFF).toList());
+    final e = _pdDictEnd(bb, 0);
+    if (e < 0) return null;
+    return rest.substring(0, e);
+  }
+  final t = RegExp(r'^[^/>\]\s][^/>\]]*').firstMatch(rest);
+  return t?.group(0)?.trim();
+}
+
+String? _pdResolveDict(Map<int, _PObj> objs, String? v) {
+  if (v == null) return null;
+  if (v.startsWith('ref:')) return objs[int.parse(v.substring(4))]?.dict;
+  return v;
+}
+
+bool _pdIsType(String dict, String t) =>
+    RegExp('/Type\\s*/$t(?![A-Za-z])').hasMatch(dict);
+
+bool _pdJpegOk(Uint8List b, int st, int en) =>
+    st >= 0 &&
+    en - st > 4 &&
+    b[st] == 0xFF &&
+    b[st + 1] == 0xD8 &&
+    b[en - 2] == 0xFF &&
+    b[en - 1] == 0xD9;
+
+/// خريطة صفحات الملف. بترجع mapped=false لو مقدرناش نقرا الشجرة
+A2RPdfPageMap a2rPdfPageMap(Uint8List b) {
+  Map<int, _PObj>? objs;
+  try {
+    objs = _pdObjects(b);
+  } catch (_) {
+    objs = null;
+  }
+  if (objs == null || objs.isEmpty) return A2RPdfPageMap(0, const [], const [], false);
+  // جذر الصفحات: من /Catalog (آخر تعريف) ولو مش موجود: /Pages من غير /Parent
+  int? root;
+  for (final e in objs.entries) {
+    if (_pdIsType(e.value.dict, 'Catalog')) {
+      final v = _pdVal(e.value.dict, '/Pages');
+      if (v != null && v.startsWith('ref:')) root = int.parse(v.substring(4));
+    }
+  }
+  if (root == null) {
+    final cands = objs.entries
+        .where((e) => _pdIsType(e.value.dict, 'Pages') && !e.value.dict.contains('/Parent'))
+        .map((e) => e.key)
+        .toList();
+    if (cands.length == 1) root = cands.first;
+  }
+  // عدد الصفحات المكتوب في الجذر (حتى لو الشجرة نفسها مش مقروءة)
+  var declared = 0;
+  if (root != null && objs[root] != null) {
+    final c = RegExp(r'/Count\s+(\d+)').firstMatch(objs[root]!.dict);
+    if (c != null) declared = int.parse(c.group(1)!);
+  }
+  if (root == null || objs[root] == null) {
+    // مفيش شجرة مقروءة: نعدّ كائنات /Type /Page بس
+    final n = objs.values.where((o) => _pdIsType(o.dict, 'Page')).length;
+    return A2RPdfPageMap(n, const [], const [], false);
+  }
+  final pageObjs = <int>[];
+  final pageRes = <String?>[];
+  final pageRot = <int>[];
+  final visited = <int>{};
+  bool walk(int n, String? inhRes, int inhRot, int depth) {
+    if (depth > 30 || !visited.add(n)) return false;
+    final o = objs![n];
+    if (o == null) return false;
+    final d = o.dict;
+    final resV = _pdVal(d, '/Resources');
+    final res = resV != null ? _pdResolveDict(objs, resV) : inhRes;
+    final rv = _pdVal(d, '/Rotate');
+    final rot = rv != null ? (int.tryParse(rv.split(RegExp(r'\s')).first) ?? inhRot) : inhRot;
+    if (_pdIsType(d, 'Pages')) {
+      final km = RegExp(r'/Kids\s*\[([^\]]*)\]').firstMatch(d);
+      if (km == null) return false;
+      for (final r in _pdRef.allMatches(km.group(1)!)) {
+        if (!walk(int.parse(r.group(1)!), res, rot, depth + 1)) return false;
+      }
+      return true;
+    }
+    if (_pdIsType(d, 'Page')) {
+      pageObjs.add(n);
+      pageRes.add(res);
+      pageRot.add(rot);
+      return true;
+    }
+    return false;
+  }
+
+  var ok = false;
+  try {
+    ok = walk(root, null, 0, 0);
+  } catch (_) {
+    ok = false;
+  }
+  if (!ok || pageObjs.isEmpty || (declared > 0 && declared != pageObjs.length)) {
+    return A2RPdfPageMap(declared > 0 ? declared : pageObjs.length, const [], const [], false);
+  }
+  final pages = <List<int>?>[];
+  for (var i = 0; i < pageObjs.length; i++) {
+    List<int>? pick;
+    final res = pageRes[i];
+    final xv = res != null ? _pdVal(res, '/XObject') : null;
+    final xd = _pdResolveDict(objs, xv);
+    if (xd != null) {
+      var forms = 0;
+      final imgs = <List<int>>[]; // [start, end, isJpeg]
+      for (final r in _pdRef.allMatches(xd)) {
+        final o = objs[int.parse(r.group(1)!)];
+        if (o == null) continue;
+        if (o.dict.contains('/Subtype') &&
+            RegExp(r'/Subtype\s*/Form').hasMatch(o.dict)) {
+          forms++;
+          continue;
+        }
+        if (!RegExp(r'/Subtype\s*/Image').hasMatch(o.dict)) continue;
+        final jpg = o.dict.contains('/DCTDecode') && _pdJpegOk(b, o.sStart, o.sEnd);
+        imgs.add([o.sStart, o.sEnd, jpg ? 1 : 0]);
+      }
+      if (forms == 0 && imgs.isNotEmpty) {
+        imgs.sort((a, b2) => (b2[1] - b2[0]).compareTo(a[1] - a[0]));
+        final big = imgs.first;
+        final bigLen = big[1] - big[0];
+        // صورة الصفحة = أكبر صورة، والباقي لازم يكون صغير جداً (شعار/علامة مائية) علشان نعتمدها
+        final othersSmall = imgs.skip(1).every((x) => (x[1] - x[0]) * 10 < bigLen);
+        if (big[2] == 1 && othersSmall) pick = [big[0], big[1]];
+      }
+    }
+    pages.add(pick);
+  }
+  return A2RPdfPageMap(pages.length, pages, pageRot, true);
+}
+
+/// خطة قراءة صفحات الملف للعدّ السريع والتعريف.
+/// pages[i] = حدود صورة JPEG للصفحة i، أو null = الصفحة تتقرا بالتحويل (render) لأنها مش صورة JPEG واضحة أو متلفّة.
+class A2RPdfPagePlan {
+  final List<List<int>?> pages;
+  final String? note; // ملاحظة للمستخدم (عدد الصفحات مختلف ...)
+  final bool review; // الملف محتاج مراجعة (مقدرناش نتأكد من الصفحات)
+  final int realPages; // 0 = مش معروف
+  A2RPdfPagePlan(this.pages, this.note, this.review, this.realPages);
+}
+
+A2RPdfPagePlan a2rPdfPagePlan(Uint8List b, List<List<int>> ranges) {
+  A2RPdfPageMap m;
+  try {
+    m = a2rPdfPageMap(b);
+  } catch (_) {
+    m = A2RPdfPageMap(0, const [], const [], false);
+  }
+  bool sameAsRanges(List<List<int>?> p) {
+    if (p.length != ranges.length) return false;
+    for (var i = 0; i < p.length; i++) {
+      final x = p[i];
+      if (x == null || x[0] != ranges[i][0] || x[1] != ranges[i][1]) return false;
+    }
+    return true;
+  }
+
+  // مفيش ولا صورة صفحة كبيرة (PDF رقمي أو كل الصور صغيرة): نفس الطريقة القديمة بالظبط
+  if (ranges.isEmpty && !m.mapped) return A2RPdfPagePlan(const [], null, false, m.pageCount);
+  if (m.mapped) {
+    // صفحة متلفّة (/Rotate) أو صورتها صغيرة (≤ 20KB زي الطريقة القديمة): بتتحوّل لوحدها بدل ما تتقرا من الصورة
+    final pages = <List<int>?>[
+      for (var i = 0; i < m.pages.length; i++)
+        (m.rotate[i] % 360 != 0 ||
+                m.pages[i] == null ||
+                m.pages[i]![1] - m.pages[i]![0] <= 20000)
+            ? null
+            : m.pages[i],
+    ];
+    // A parsed page tree is authoritative. Never replace null/rotated
+    // pages with raw JPEG order, even when image and page counts match.
+    final jpegPages = pages.where((p) => p != null).length;
+    if (jpegPages == pages.length) {
+      if (sameAsRanges(pages)) return A2RPdfPagePlan(pages, null, false, m.pageCount);
+      final diffN = ranges.length != pages.length;
+      return A2RPdfPagePlan(
+        pages,
+        diffN
+            ? 'عدد الصفحات مختلف — راجع الملف: الملف ${pages.length} صفحة وصور الصفحات ${ranges.length} (اتقرت كل صفحة من صورتها حسب ترتيب الملف)'
+            : 'ترتيب صور الصفحات جوه الملف مختلف عن ترتيب الصفحات — اتقرت بترتيب الصفحات الصح',
+        diffN,
+        m.pageCount,
+      );
+    }
+    final rend = <int>[
+      for (var i = 0; i < pages.length; i++)
+        if (pages[i] == null) i + 1,
+    ];
+    final diffN = ranges.length != pages.length;
+    return A2RPdfPagePlan(
+      pages,
+      '${diffN ? 'عدد الصفحات مختلف — راجع الملف: الملف ${pages.length} صفحة وصور الصفحات ${ranges.length} • ' : ''}'
+      'الصفحات ${rend.join('، ')} اتقرت بالتحويل (صورتها مش JPEG عادية أو صغيرة أو الصفحة متلفّة)',
+      diffN,
+      m.pageCount,
+    );
+  }
+  // الشجرة مش مقروءة: الطريقة القديمة، ولو عدد الصفحات معروف ومختلف نعلّم الملف للمراجعة
+  final pl = ranges.map((r) => <int>[r[0], r[1]]).toList();
+  if (m.pageCount > 0 && m.pageCount != ranges.length && ranges.isNotEmpty) {
+    return A2RPdfPagePlan(
+      pl,
+      'عدد الصفحات مختلف — راجع الملف: الملف ${m.pageCount} صفحة واتقرا منه ${ranges.length} صورة',
+      true,
+      m.pageCount,
+    );
+  }
+  return A2RPdfPagePlan(pl, null, false, m.pageCount);
+}
+
+// خطة صفحات الملف (في isolate علشان الواجهة ما تهنجش)
+Future<A2RPdfPagePlan> _pdfPagePlanAsync(Uint8List b) =>
+    Isolate.run(() => a2rPdfPagePlan(b, _pdfJpegRanges(b)));
+
+// ───────── قراءات الصفحات المحفوظة من مرحلة التعريف: علشان نفس الصورة ما تتقراش مرتين ─────────
+// المفتاح = مكان الصورة + طولها + بصمة (FNV) لكل البايتات، فبيتستخدم بس لو الصورة نفسها بالظبط.
+final Map<String, RecognizedText> _ocrCache = <String, RecognizedText>{};
+const int _kOcrCacheMax = 60; // حد أقصى علشان الذاكرة (صفحات التعريف بس: غالباً 1-3 صفحات لكل ملف)
+
+String _jpegKey(Uint8List b, List<int> rg) {
+  var h = 0x811c9dc5;
+  for (var i = rg[0]; i < rg[1]; i++) {
+    h = ((h ^ b[i]) * 0x01000193) & 0xFFFFFFFF;
+  }
+  return '${rg[0]}:${rg[1]}:${h.toRadixString(16)}';
+}
+
+void _ocrCachePut(String k, RecognizedText t) {
+  if (_ocrCache.length < _kOcrCacheMax) _ocrCache[k] = t;
+}
+
+/// قراءة صورة JPEG لصفحة (من الذاكرة لو اتقرت قبل كده بنفس البايتات)
+Future<RecognizedText> _ocrJpegPage(
+  TextRecognizer rec,
+  Uint8List bytes,
+  List<int> rg,
+  String name, {
+  bool keep = false,
+}) async {
+  final k = _jpegKey(bytes, rg);
+  final c = keep ? _ocrCache[k] : _ocrCache.remove(k);
+  if (c != null) return c;
+  _ensureMTmp();
+  final path = '$mTmpDir/$name.jpg';
+  await File(path).writeAsBytes(Uint8List.sublistView(bytes, rg[0], rg[1]));
+  try {
+    final res = await _ocr(rec, path);
+    if (keep) _ocrCachePut(k, res);
+    return res;
+  } finally {
+    try {
+      File(path).deleteSync();
+    } catch (_) {}
+  }
+}
+
+/// تحويل صفحة واحدة لصورة PNG (نفس طريقة التحويل القديمة) - للصفحات اللي مش صورة JPEG
+Future<String> _renderPagePng(Uint8List bytes, int pi, String path, int dpiWant) async {
+  final dpi = await _safeDpi(bytes, pi, dpiWant.toDouble());
+  await for (final page in Printing.raster(bytes, pages: [pi], dpi: dpi)) {
+    final png = await page.toPng();
+    _ensureMTmp();
+    await File(path).writeAsBytes(png);
+    return path;
+  }
+  throw Exception('render failed p${pi + 1}');
 }
 
 class _SA {
@@ -4955,7 +9200,9 @@ class _SA {
 }
 
 // مبلغ بصيغة 1,234.56 أو 12.50. بنرفض الرقم لو لازق في حرف قبله (S21.57 = غالباً 521.57 اتقرا غلط) علشان ما نحسبش مبلغ غلط
-final RegExp _amtRe = RegExp(r'(?<![\dA-Za-z.,])(\d{1,3}(?:,\d{3})*|\d+)\.(\d{2})(?!\d)');
+final RegExp _amtRe = RegExp(
+  r'(?<![\dA-Za-z.,])(\d{1,3}(?:,\d{3})*|\d+)\.(\d{2})(?!\d)',
+);
 double? _amtIn(String t) {
   final m = _amtRe.firstMatch(t);
   if (m == null) return null;
@@ -4964,7 +9211,8 @@ double? _amtIn(String t) {
 
 class _StructPage {
   int sm = 0, mx = 0;
-  int sm2 = 0; // الطريقة التانية: علامات إيصال الدفع بس (من غير الشعار/Terminal)
+  int sm2 =
+      0; // الطريقة التانية: علامات إيصال الدفع بس (من غير الشعار/Terminal)
   int sm3 = 0; // الطريقة 3 (الأساسية): عدّ بالتسلسل الرأسي للعلامات جوه كل عمود
   int vote = 0, voteN = 0; // التصويت: العدد اللي أكتر أنواع علامات متفقة عليه (voteN = كام نوع اتفق)
   double h = 3000;
@@ -4977,11 +9225,17 @@ class _StructPage {
 // بنمشي على علامات العمود من فوق، وكل ما الترتيب يرجع للأول (رتبة أقل أو زي اللي قبلها) يبقى ده إيصال جديد.
 // علامة ناقصة (قلم/تغطية/OCR) مش بتغيّر العدد، وعلامة زيادة قريبة جداً من نفس النوع (أقل من 0.7 من المسافة بين إيصالين) بتتدمج.
 int _seqCountCol(List<_SA> col, double h) {
-  const rank = <String, int>{'logo': 0, 'term': 1, 'rrn': 2, 'amount': 3, 'appr': 4};
+  const rank = <String, int>{
+    'logo': 0,
+    'term': 1,
+    'rrn': 2,
+    'amount': 3,
+    'appr': 4,
+  };
   final c = [...col]..sort((a, b) => a.cy.compareTo(b.cy));
   final strong = <double>[
     for (final a in c)
-      if (a.t == 'logo' || a.t == 'amount' || a.t == 'appr') a.cy
+      if (a.t == 'logo' || a.t == 'amount' || a.t == 'appr') a.cy,
   ]..sort();
   final gaps = <double>[];
   for (var i = 1; i < strong.length; i++) {
@@ -5018,18 +9272,23 @@ bool _isIdSlip(RecognizedText res) {
   if (lines.isEmpty || lines.length > 16) return false;
   final all = lines.map((l) => l.text.toUpperCase()).join('\n');
   // أي علامة من علامات إيصال الدفع = مش ورقة تعريف
-  if (RegExp(r'TERMINAL|RRN|AMOUNT|APPROVED|NATIONAL|BANK\s*OF\s*EGYPT|BATCH|TOTAL|SALE|GRAND|CARD|REPRINT')
-      .hasMatch(all)) {
+  if (RegExp(
+    r'TERMINAL|RRN|AMOUNT|APPROVED|NATIONAL|BANK\s*OF\s*EGYPT|BATCH|TOTAL|SALE|GRAND|CARD|REPRINT',
+  ).hasMatch(all)) {
     return false;
   }
   // رقم RRN (12 رقم) معناه إيصال حقيقي
-  if (RegExp(r'(?<!\d)\d{12}(?!\d)').hasMatch(all.replaceAll(RegExp(r'[ \t]'), ''))) return false;
-  // TID بقراءة متساهلة (TID:50335987 أو T1D أو TlD ...)
-  final hasTid = RegExp(r'\bT\s?[I1L|]\s?D\b\W{0,4}[\dOo]{7,9}').hasMatch(all) ||
+  if (RegExp(r'(?<!\d)\d{12}(?!\d)')
+      .hasMatch(all.replaceAll(RegExp(r'[ \t]'), '')))
+    return false;
+  // TID بقراءة متساهلة (TID:12345678 أو T1D أو TlD ...)
+  final hasTid =
+      RegExp(r'\bT\s?[I1L|]\s?D\b\W{0,4}[\dOo]{7,9}').hasMatch(all) ||
       RegExp(r'\bT\s?[I1L|]\s?D\b').hasMatch(all);
   if (hasTid) return true;
   // لو كلمة TID اتقرت غلط: رقم ماكينة معروف + تاريخ، من غير أي علامات إيصال
-  final hasDate = RegExp(r'\d{2}\s?[/.\-]\s?\d{2}\s?[/.\-]\s?20\d{2}').hasMatch(all);
+  final hasDate = RegExp(r'\d{2}\s?[/.\-]\s?\d{2}\s?[/.\-]\s?20\d{2}')
+      .hasMatch(all);
   return hasDate && lines.length <= 8 && findTerminalIn([all]) != null;
 }
 
@@ -5067,13 +9326,19 @@ _StructPage _structCount(RecognizedText res) {
       if (o.cy <= ap.cy || o.cy >= l.cy) continue;
       if (((o.left + o.right) / 2 - lcx).abs() > 0.1 * w) continue;
       final t = o.text.toUpperCase();
-      if (nameRe.hasMatch(t) || t.contains('TERMINAL') || t.contains('MERCHANT ID') || rrnRe.hasMatch(t)) return false;
+      if (nameRe.hasMatch(t) ||
+          t.contains('TERMINAL') ||
+          t.contains('MERCHANT ID') ||
+          rrnRe.hasMatch(t))
+        return false;
     }
     return true;
   }
+
   for (final l in lines) {
     final u = l.text.toUpperCase();
-    void add(String t, [double? v]) => all.add(_SA(t, (l.left + l.right) / 2, l.cy, l.left, l.right)..v = v);
+    void add(String t, [double? v]) =>
+        all.add(_SA(t, (l.left + l.right) / 2, l.cy, l.left, l.right)..v = v);
     if (nameRe.hasMatch(u)) add('logo');
     if (u.contains('TERMINAL')) add('term');
     if (rrnRe.hasMatch(u)) add('rrn');
@@ -5096,7 +9361,9 @@ _StructPage _structCount(RecognizedText res) {
         if (nb != null) av = _amtIn(nb.text);
       }
       add('amount', av);
-      out.dbgAmt.add('${l.text.length > 22 ? l.text.substring(0, 22) : l.text}@${h > 0 ? (l.cy * 100 / h).round() : 0}%');
+      out.dbgAmt.add(
+        '${l.text.length > 22 ? l.text.substring(0, 22) : l.text}@${h > 0 ? (l.cy * 100 / h).round() : 0}%',
+      );
     }
     if (u.contains('APPROVED')) add('appr');
   }
@@ -5105,7 +9372,10 @@ _StructPage _structCount(RecognizedText res) {
   for (final a in all) {
     var dup = false;
     for (final o in ded) {
-      if (o.t == a.t && o.l < a.r && a.l < o.r && (o.cy - a.cy).abs() < h * 0.02) {
+      if (o.t == a.t &&
+          o.l < a.r &&
+          a.l < o.r &&
+          (o.cy - a.cy).abs() < h * 0.02) {
         dup = true;
         break;
       }
@@ -5185,7 +9455,9 @@ bool sameDay(ReceiptItem a, ReceiptItem b) =>
 Future<bool> chooseAndOpenFolder(BuildContext context, String path) async {
   var handlers = <Map<String, String>>[];
   try {
-    handlers = _toHandlers(await _chan.invokeMethod<List<dynamic>>('folderHandlers', {'path': path}));
+    handlers = _toHandlers(
+      await _chan.invokeMethod<List<dynamic>>('folderHandlers', {'path': path}),
+    );
   } catch (_) {}
   handlers = handlers.where((h) => h['pkg'] != 'com.termux').toList();
   _numberVariants(handlers);
@@ -5195,7 +9467,12 @@ Future<bool> chooseAndOpenFolder(BuildContext context, String path) async {
     title: 'افتح الفولدر بواسطة',
     handlers: handlers,
     prefKey: 'defFolder',
-    systemOption: <String, String>{'pkg': '', 'cls': '', 'kind': 'tree', 'label': 'متصفح ملفات النظام'},
+    systemOption: <String, String>{
+      'pkg': '',
+      'cls': '',
+      'kind': 'tree',
+      'label': 'متصفح ملفات النظام',
+    },
   );
   if (picked == null) return true; // المستخدم قفل القايمة
   try {
@@ -5214,7 +9491,8 @@ Future<bool> chooseAndOpenFolder(BuildContext context, String path) async {
 Map<String, String>? _loadDefaultHandler(String key) {
   try {
     final v = _readCfg()[key];
-    if (v is Map) return {for (final e in v.entries) e.key.toString(): e.value.toString()};
+    if (v is Map)
+      return {for (final e in v.entries) e.key.toString(): e.value.toString()};
   } catch (_) {}
   return null;
 }
@@ -5237,7 +9515,11 @@ void resetDefaultHandlers(BuildContext context) {
     _saveDefaultHandler(k, null);
   }
   ScaffoldMessenger.of(context).showSnackBar(
-    const SnackBar(content: w.Text('اتمسحت التطبيقات الافتراضية. هتختار من جديد المرة الجاية.')),
+    const SnackBar(
+      content: w.Text(
+        'اتمسحت التطبيقات الافتراضية. هتختار من جديد المرة الجاية.',
+      ),
+    ),
   );
 }
 
@@ -5245,7 +9527,10 @@ List<Map<String, String>> _toHandlers(dynamic r) {
   final out = <Map<String, String>>[];
   if (r is List) {
     for (final e in r) {
-      if (e is Map) out.add({for (final en in e.entries) en.key.toString(): en.value.toString()});
+      if (e is Map)
+        out.add({
+          for (final en in e.entries) en.key.toString(): en.value.toString(),
+        });
     }
   }
   return out;
@@ -5258,27 +9543,29 @@ void _numberVariants(List<Map<String, String>> hs) {
 }
 
 Widget _handlerTile(Widget icon, String label, VoidCallback onTap) => InkWell(
-      borderRadius: BorderRadius.circular(12),
-      onTap: onTap,
-      child: SizedBox(
-        width: 84,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 6),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              icon,
-              const SizedBox(height: 4),
-              Text(label,
-                  maxLines: 2,
-                  textAlign: TextAlign.center,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontSize: 11)),
-            ],
+  borderRadius: BorderRadius.circular(12),
+  onTap: onTap,
+  child: SizedBox(
+    width: 84,
+    child: Padding(
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          icon,
+          const SizedBox(height: 4),
+          Text(
+            label,
+            maxLines: 2,
+            textAlign: TextAlign.center,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(fontSize: 11),
           ),
-        ),
+        ],
       ),
-    );
+    ),
+  ),
+);
 
 // بيعرض التطبيقات المتاحة وانت تختار. لو اخترت "الافتراضي" بيتحفظ وبعدها بيفتح علطول
 Future<Map<String, String>?> chooseHandler(
@@ -5290,10 +9577,17 @@ Future<Map<String, String>?> chooseHandler(
 }) async {
   final saved = _loadDefaultHandler(prefKey);
   if (saved != null) {
-    if (systemOption != null && saved['kind'] == systemOption['kind'] && (saved['pkg'] ?? '').isEmpty) {
+    if (systemOption != null &&
+        saved['kind'] == systemOption['kind'] &&
+        (saved['pkg'] ?? '').isEmpty) {
       return saved;
     }
-    if (handlers.any((h) => h['pkg'] == saved['pkg'] && h['cls'] == saved['cls'] && h['kind'] == saved['kind'])) {
+    if (handlers.any(
+      (h) =>
+          h['pkg'] == saved['pkg'] &&
+          h['cls'] == saved['cls'] &&
+          h['kind'] == saved['kind'],
+    )) {
       return saved;
     }
   }
@@ -5308,7 +9602,10 @@ Future<Map<String, String>?> chooseHandler(
           shrinkWrap: true,
           children: [
             ListTile(
-              title: Text(title, style: const TextStyle(fontWeight: FontWeight.bold)),
+              title: Text(
+                title,
+                style: const TextStyle(fontWeight: FontWeight.bold),
+              ),
             ),
             CheckboxListTile(
               value: makeDefault,
@@ -5326,7 +9623,11 @@ Future<Map<String, String>?> chooseHandler(
                   for (final h in handlers)
                     _handlerTile(
                       h['icon'] != null && h['icon']!.isNotEmpty
-                          ? Image.memory(base64Decode(h['icon']!), width: 52, height: 52)
+                          ? Image.memory(
+                              base64Decode(h['icon']!),
+                              width: 52,
+                              height: 52,
+                            )
                           : const Icon(Icons.apps, size: 52),
                       h['label'] ?? h['pkg'] ?? '',
                       () {
@@ -5339,7 +9640,8 @@ Future<Map<String, String>?> chooseHandler(
                       const Icon(Icons.folder_special, size: 52),
                       systemOption['label'] ?? 'النظام',
                       () {
-                        if (makeDefault) _saveDefaultHandler(prefKey, systemOption);
+                        if (makeDefault)
+                          _saveDefaultHandler(prefKey, systemOption);
                         Navigator.pop(c, systemOption);
                       },
                     ),
@@ -5362,7 +9664,9 @@ Future<List<String>?> pickFilesViaChooser(
   required String prefKey,
 }) async {
   try {
-    var handlers = _toHandlers(await _chan.invokeMethod<List<dynamic>>('pickHandlers', {'mime': mime}));
+    var handlers = _toHandlers(
+      await _chan.invokeMethod<List<dynamic>>('pickHandlers', {'mime': mime}),
+    );
     _numberVariants(handlers);
     if (!context.mounted) return null;
     final picked = await chooseHandler(
@@ -5370,7 +9674,12 @@ Future<List<String>?> pickFilesViaChooser(
       title: title,
       handlers: handlers,
       prefKey: prefKey,
-      systemOption: <String, String>{'pkg': '', 'cls': '', 'kind': 'system', 'label': 'منتقي ملفات النظام'},
+      systemOption: <String, String>{
+        'pkg': '',
+        'cls': '',
+        'kind': 'system',
+        'label': 'منتقي ملفات النظام',
+      },
     );
     if (picked == null) return <String>[];
     final r = await _chan.invokeMethod<List<dynamic>>('pickWith', {
@@ -5400,38 +9709,317 @@ Future<void> askBatteryExempt({bool force = false}) async {
   } catch (_) {}
 }
 
-String _periodLabelOf(int d) => d == 0 ? 'اليوم' : d == 1 ? 'يومين' : d == 2 ? '3 أيام' : 'الكل';
+// لو إذن الإشعارات مقفول: مفيش إشعار هيظهر وانت برا التطبيق. بنقولك وبنفتحلك الإعدادات
+Future<void> ensureNotifPerm(BuildContext context) async {
+  try {
+    var st = await Permission.notification.status;
+    if (!st.isGranted) st = await Permission.notification.request();
+    if (st.isGranted) return;
+  } catch (_) {
+    return;
+  }
+  if (!context.mounted) return;
+  ScaffoldMessenger.of(context).showSnackBar(
+    SnackBar(
+      content: w.Text(
+        tr(
+          'الإشعارات مقفولة للتطبيق، فمش هيجيلك إشعار النتيجة وانت برا التطبيق. فعّلها من الإعدادات.',
+        ),
+      ),
+      duration: const Duration(seconds: 12),
+      action: SnackBarAction(
+        label: tr('الإعدادات'),
+        onPressed: () {
+          openAppSettings();
+        },
+      ),
+    ),
+  );
+}
 
-// كارت إحصائية صغير (أيقونة + رقم + اسم) بيتوزع بالتساوي جوه Row
-Widget _statCard(IconData icon, String label, String value, Color c) => Expanded(
-      child: Card(
-        margin: const EdgeInsets.symmetric(horizontal: 2),
+String _periodLabelOf(int d) => d == 0
+    ? 'اليوم'
+    : d == 1
+    ? 'يومين'
+    : d == 2
+    ? '3 أيام'
+    : 'الكل';
+
+// عدّاد صغير جوه لوحة الإحصائيات: رقم + اسم. بيتضغط بس لو ليه إجراء.
+Widget _statChip(
+  IconData icon,
+  String label,
+  String value,
+  MaterialColor c, {
+  VoidCallback? onTap,
+}) => Expanded(
+  child: Builder(
+    builder: (ctx) {
+      final cs = Theme.of(ctx).colorScheme;
+      final dim = value == '0';
+      final col = dim ? cs.onSurfaceVariant.withAlpha(140) : _tone(ctx, c);
+      return InkWell(
+        borderRadius: BorderRadius.circular(10),
+        onTap: onTap,
         child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 4),
+          padding: const EdgeInsets.symmetric(vertical: 6),
           child: Column(
+            mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(icon, size: 18, color: c),
-              const SizedBox(height: 2),
               FittedBox(
-                  child: w.Text(value, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15))),
-              Text(label, style: const TextStyle(fontSize: 11)),
+                fit: BoxFit.scaleDown,
+                child: w.Text(
+                  value,
+                  style: TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.w800,
+                    color: col,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 2),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Icon(icon, size: 12, color: col),
+                  const SizedBox(width: 3),
+                  Flexible(
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(
+                        label,
+                        maxLines: 1,
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
             ],
           ),
         ),
+      );
+    },
+  ),
+);
+
+// لوحة الإحصائيات الموحّدة: رقم رئيسي كبير فوق، وعدّادات ثانوية تحته في صف واحد
+Widget _statHero(
+  BuildContext context,
+  IconData icon,
+  String label,
+  String value,
+  List<Widget> chips,
+) {
+  final cs = Theme.of(context).colorScheme;
+  final kids = <Widget>[];
+  for (var i = 0; i < chips.length; i++) {
+    if (i > 0)
+      kids.add(Container(width: 1, height: 30, color: cs.outlineVariant));
+    kids.add(chips[i]);
+  }
+  return Container(
+    padding: const EdgeInsets.fromLTRB(12, 10, 12, 4),
+    decoration: BoxDecoration(
+      color: cs.surfaceContainerLow,
+      borderRadius: BorderRadius.circular(16),
+      border: Border.all(color: cs.outlineVariant),
+    ),
+    child: Column(
+      children: [
+        Row(
+          children: [
+            Container(
+              width: 38,
+              height: 38,
+              decoration: BoxDecoration(
+                color: cs.primary.withAlpha(34),
+                borderRadius: BorderRadius.circular(11),
+              ),
+              child: Icon(icon, size: 21, color: cs.primary),
+            ),
+            const SizedBox(width: 10),
+            Text(
+              label,
+              style: TextStyle(fontSize: 13, color: cs.onSurfaceVariant),
+            ),
+            Expanded(
+              child: Align(
+                alignment: AlignmentDirectional.centerEnd,
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: w.Text(
+                    value,
+                    textDirection: TextDirection.ltr,
+                    style: const TextStyle(
+                      fontSize: 30,
+                      fontWeight: FontWeight.w800,
+                      height: 1.1,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        Divider(height: 1, color: cs.outlineVariant),
+        const SizedBox(height: 2),
+        Row(children: kids),
+      ],
+    ),
+  );
+}
+
+// كارت إحصائية: الرقم هو الأبرز، الاسم تحته. بيتلوّن بحدود خفيفة لما الرقم مش صفر. بيتضغط بس لو ليه إجراء.
+Widget _statCard(
+  IconData icon,
+  String label,
+  String value,
+  Color c, {
+  VoidCallback? onTap,
+  bool compact = false,
+}) => Expanded(
+  child: Builder(
+    builder: (ctx) {
+      final dim = value == '0';
+      final cs = Theme.of(ctx).colorScheme;
+      final accent = c == Colors.blueGrey ? cs.primary : c;
+      final active = !dim && c != Colors.blueGrey;
+      return Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 2),
+        child: Material(
+          color: active
+              ? accent.withAlpha(_isDark(ctx) ? 34 : 26)
+              : cs.surfaceContainerLow,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
+            side: BorderSide(
+              color: active ? accent.withAlpha(120) : cs.outlineVariant,
+            ),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: onTap,
+            child: SizedBox(
+              height: 58,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 4),
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: w.Text(
+                        value,
+                        style: TextStyle(
+                          fontWeight: FontWeight.w800,
+                          fontSize: 19,
+                          height: 1.15,
+                          color: dim
+                              ? cs.onSurfaceVariant.withAlpha(150)
+                              : cs.onSurface,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Icon(
+                          icon,
+                          size: 11,
+                          color: dim
+                              ? cs.onSurfaceVariant.withAlpha(120)
+                              : accent,
+                        ),
+                        const SizedBox(width: 3),
+                        Flexible(
+                          child: FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: Text(
+                              label,
+                              maxLines: 1,
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                color: cs.onSurfaceVariant,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    },
+  ),
+);
+
+// فلتر مضغوط (شيبس صغيرة على نفس سطر "عرض"). شيب المراجعة رمادي لو مفيش مراجعة
+Widget _filterRowCompact(
+  bool reviewOnly,
+  int all,
+  int review,
+  void Function(bool) onPick,
+) {
+  const tight = VisualDensity(horizontal: -3, vertical: -3);
+  const fs = TextStyle(fontSize: 12);
+  return Row(
+    children: [
+      const Icon(Icons.filter_list_rounded, size: 16),
+      const SizedBox(width: 6),
+      const Text(
+        'عرض',
+        style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12),
       ),
-    );
+      const SizedBox(width: 8),
+      ChoiceChip(
+        label: Text('الكل ($all)', style: fs),
+        visualDensity: tight,
+        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        selected: !reviewOnly,
+        onSelected: (_) => onPick(false),
+      ),
+      const SizedBox(width: 6),
+      ChoiceChip(
+        label: Text('مراجعة ($review)', style: fs),
+        visualDensity: tight,
+        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        selected: reviewOnly,
+        onSelected: review == 0 ? null : (_) => onPick(true),
+      ),
+    ],
+  );
+}
 
 // لون ثابت لكل وحدة (حسب رقم الصف) علشان تتميز بالنظر
 Color _unitColor(int? row) {
   const p = [
-    Colors.blue, Colors.teal, Colors.purple, Colors.orange, Colors.pink, Colors.indigo,
-    Colors.green, Colors.brown, Colors.cyan, Colors.red, Colors.lime, Colors.deepPurple,
+    Colors.blue,
+    Colors.teal,
+    Colors.purple,
+    Colors.orange,
+    Colors.pink,
+    Colors.indigo,
+    Colors.green,
+    Colors.brown,
+    Colors.cyan,
+    Colors.red,
+    Colors.lime,
+    Colors.deepPurple,
   ];
   if (row == null) return Colors.grey;
   return p[row % p.length];
 }
 
-// ───────────────────── الشاشة الرئيسية ─────────────────────
 class HomePage extends StatefulWidget {
   const HomePage({super.key});
 
@@ -5446,7 +10034,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   String? customOut;
   bool busy = false;
   double progress = 0;
-  String status = 'اضغط "بدء المعالجة الشاملة" لسحب الصور وتوليد الإكسيل والـ PDF.';
+  String status = 'اضغط "فحص التقفيل" لسحب الصور وتوليد الإكسيل والـ PDF.';
   final List<ReceiptItem> processedItems = [];
   String? standardXlsxPath;
   String? generatedPdfPath;
@@ -5454,51 +10042,125 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   List<int> missingTerminals = [];
   final List<String> warnings = [];
   final List<String> excludedPay = [];
-  final List<SysTotal> sysReads = []; // صور السيستم اللي اتقرت
   bool autoRotate = false; // أبطأ: بيجرّب تدوير كل صورة مش إيصال
   String sourceNote = '';
   bool reviewOnly = false;
-  int alertsOpen = 0; // شريط التنبيهات: 0 مقفول، 1 ناقص، 2 ملاحظات، 3 فرق السيستم
+  String _q = '';
+  int _sort = 0;
+  final TextEditingController _searchCtl = TextEditingController();
   bool stopReq = false;
   bool autoScan = false;
   bool settingsOpen = false;
   Timer? _autoTimer;
-  String _doneSig = '';
-  String _pendSig = '';
-  bool _fullRunning = false;
-  Set<String> _quickPend = <String>{};
+  Set<String> _quickPend =
+      <String>{}; // ملفات جديدة لسه حجمها بيتغير (التنزيل ما خلصش)
+  bool _fullRunning = false; // فحص يدوي كامل شغال أو بيبدأ: الفحص الخفيف يستنى
+  bool reviewHold =
+      false; // الإكسيل/الـ PDF متوقفين لحد ما تخلّص مراجعة الإيصالات
+
+  void _saveClosing({bool force = false}) {
+    if (busy && !force) return;
+    saveClosingState(
+      items: processedItems,
+      missing: missingTerminals,
+      warnings: warnings,
+      excludedPay: excludedPay,
+      sourceNote: sourceNote,
+    );
+  }
+
+  // رجوع نتايج آخر فحص بعد فتح التطبيق من جديد (الصور اللي اتمسحت من الجهاز بتتشال)
+  void _restoreClosing() {
+    try {
+      if (processedItems.isNotEmpty) return;
+      final m = loadClosingState();
+      if (m == null) return;
+      final its = <ReceiptItem>[];
+      for (final e in (m['items'] as List? ?? const [])) {
+        if (e is! Map) continue;
+        final it = ReceiptItem.fromJson(e);
+        if (it.path.isEmpty || !File(it.path).existsSync()) continue;
+        applyReceiptFix(it, loadFixes(), it.key);
+        its.add(it);
+      }
+      if (its.isEmpty) return;
+      processedItems.addAll(its);
+      missingTerminals = [
+        for (final e in (m['missing'] as List? ?? const [])) (e as num).toInt(),
+      ];
+      warnings.addAll([
+        for (final e in (m['warnings'] as List? ?? const [])) e.toString(),
+      ]);
+      excludedPay.addAll([
+        for (final e in (m['excludedPay'] as List? ?? const [])) e.toString(),
+      ]);
+      sourceNote = (m['sourceNote'] as String?) ?? '';
+      reviewHold =
+          (kHoldExcelUntilReviewed || kHoldPdfUntilReviewed) &&
+          its.any((e) => e.needsReview);
+      status =
+          'رجّعت نتايج آخر فحص: ${_countLine()}'
+          '${reviewHold ? '\n⏸️ الإكسيل والـ PDF هيتعملوا أول ما تخلّص مراجعة الإيصالات اللي عليها علامة ⚠️.' : ''}';
+    } catch (_) {}
+  }
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    autoScan = _readCfg()['autoScan'] == true;
+    // v97: الفحص التلقائي بيفضل على آخر حالة انت سبته عليها: لو كان شغال بيرجع يشتغل لوحده أول ما التطبيق يفتح،
+    // وما بيتقفلش غير لما تقفله انت بإيدك (أو "رجّع كل الإعدادات للافتراضي").
+    final cfg0 = _readCfg();
+    autoScan = cfg0['autoScan'] == true;
     homeAutoG = autoScan;
     homeRunG = () => runFullPipeline();
     homeSumG = _countLine;
     openReqG.addListener(_onOpenReqHome);
+    stopKeepAliveSafe();
     days = sharedDays.value;
     sharedDays.addListener(_syncDays);
     wipeSignal.addListener(_onWipe);
-    registryRev.addListener(_onRegistry);
+    settingsResetSignal.addListener(_onSettingsReset);
     customDir = loadFolder();
     customOut = loadOutDir();
     if (customOut != null && customOut!.isNotEmpty) outputDir = customOut!;
-    if (autoScan) _startAuto();
-    // أول ما التطبيق يفتح: اطلب إذن الملفات وانزّل شيت الإعدادات وشيت النتيجة تلقائي
-    WidgetsBinding.instance.addPostFrameCallback((_) async {
-      try {
-        if (!await Permission.manageExternalStorage.isGranted) {
-          await Permission.manageExternalStorage.request();
-        }
-      } catch (_) {}
-      await prepareDefaultFiles();
-    });
+    _restoreClosing();
+    if (autoScan) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _resumeAuto());
+    }
+  }
+
+  // v97: رجوع الفحص التلقائي بعد فتح التطبيق من غير ما نسأل عن أي إذن تاني.
+  // لو إذن اتشال: الفحص يفضل مفعّل، وبنقولك إيه الناقص بدل ما يقف من غير ما تعرف.
+  Future<void> _resumeAuto() async {
+    if (!mounted || !autoScan) return;
+    final miss = await autoPermMissing();
+    if (!mounted || !autoScan) return;
+    _startAuto();
+    if (miss.isNotEmpty && !busy) {
+      setState(
+        () => status =
+            '⚠️ الفحص التلقائي لسه مفعّل، بس ناقصه: ${miss.join(' و ')}. افتحه من إعدادات التليفون علشان يشتغل صح.',
+      );
+    }
   }
 
   void _syncDays() {
     if (!mounted || busy || days == sharedDays.value) return;
     setState(() => days = sharedDays.value);
+  }
+
+  // "رجّع كل الإعدادات للافتراضي": الفولدرات والفترة والفحص التلقائي والصور المقلوبة
+  void _onSettingsReset() {
+    if (!mounted) return;
+    if (autoScan) _setAuto(false);
+    setState(() {
+      customDir = null;
+      customOut = null;
+      outputDir = defaultOutputDir;
+      autoRotate = false;
+      days = 0;
+    });
   }
 
   void _onWipe() {
@@ -5508,13 +10170,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       missingTerminals = [];
       warnings.clear();
       excludedPay.clear();
-      sysReads.clear();
       standardXlsxPath = null;
       generatedPdfPath = null;
       extraPdfPaths = [];
       reviewOnly = false;
+      reviewHold = false;
       sourceNote = '';
-      status = 'تم مسح كل حاجة. اضغط "بدء المعالجة الشاملة" لبدء يوم جديد.';
+      deleteClosingState();
+      status = 'تم مسح كل حاجة. اضغط "فحص التقفيل" لبدء يوم جديد.';
     });
   }
 
@@ -5539,9 +10202,17 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         await _refresh();
       } else {
         if (it.amount <= 0 || it.row == null) {
-          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-              content: w.Text(_l(context, 'كمّل المبلغ والماكينة من زر القلم الأول.',
-                  'Fill in the amount and machine with the pencil button first.'))));
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: w.Text(
+                _l(
+                  context,
+                  'كمّل المبلغ والماكينة من زر القلم الأول.',
+                  'Fill in the amount and machine with the pencil button first.',
+                ),
+              ),
+            ),
+          );
           return;
         }
         it.ok = true;
@@ -5571,6 +10242,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       } else {
         it.userExcluded = true;
         it.ok = false;
+        if (it.ignoredDoc) {
+          // سحب صورة متجاهلة لـ "غلط" = تجاهلها نهائي (علشان ما تفضلش مانعة الإكسيل)
+          it.ignoredDoc = false;
+          it.ign = 'drop';
+        }
         saveFix(it);
         await _refresh();
       }
@@ -5581,14 +10257,19 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   Widget _swipeWrap(ReceiptItem item, Widget card) {
     final okLabel = item.dupSuspect
         ? _l(context, 'احتسبه باتش ✓', 'Count it ✓')
-        : (item.dateOdd ? _l(context, 'سيب تاريخه ✓', 'Keep date ✓') : _l(context, 'صح ✓', 'OK ✓'));
+        : (item.dateOdd
+              ? _l(context, 'سيب تاريخه ✓', 'Keep date ✓')
+              : _l(context, 'صح ✓', 'OK ✓'));
     final badLabel = item.dupSuspect
         ? _l(context, 'مكرر - استبعده ✗', 'Duplicate ✗')
-        : (item.dateOdd ? _l(context, 'تاريخ الأغلب ✗', 'Use main date ✗') : _l(context, 'غلط (استبعاد) ✗', 'Wrong (Exclude) ✗'));
+        : (item.dateOdd
+              ? _l(context, 'تاريخ الأغلب ✗', 'Use main date ✗')
+              : _l(context, 'غلط (استبعاد) ✗', 'Wrong (Exclude) ✗'));
     return Dismissible(
       key: ValueKey('sw_${item.path}_${item.userExcluded}_${item.ok}'),
       direction: DismissDirection.horizontal,
       confirmDismiss: (dir) async {
+        HapticFeedback.lightImpact();
         await _onSwipe(item, dir == DismissDirection.startToEnd);
         return false;
       },
@@ -5597,14 +10278,20 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         color: _tintBg(context, Colors.green, strong: true),
         alignment: AlignmentDirectional.centerStart,
         padding: const EdgeInsets.symmetric(horizontal: 20),
-        child: w.Text(okLabel, style: const TextStyle(fontWeight: FontWeight.bold)),
+        child: w.Text(
+          okLabel,
+          style: const TextStyle(fontWeight: FontWeight.bold),
+        ),
       ),
       secondaryBackground: Container(
         margin: const EdgeInsets.symmetric(vertical: 4),
         color: _tintBg(context, Colors.red, strong: true),
         alignment: AlignmentDirectional.centerEnd,
         padding: const EdgeInsets.symmetric(horizontal: 20),
-        child: w.Text(badLabel, style: const TextStyle(fontWeight: FontWeight.bold)),
+        child: w.Text(
+          badLabel,
+          style: const TextStyle(fontWeight: FontWeight.bold),
+        ),
       ),
       child: card,
     );
@@ -5613,64 +10300,40 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _life = state;
-    if (state == AppLifecycleState.resumed) prepareDefaultFiles();
+    // التطبيق رايح للخلفية / بيتقفل: نحفظ نتايج التقفيل الحالية
+    if (state != AppLifecycleState.resumed) _saveClosing();
+    // رجعت للتطبيق: نعرض هل المراقبة كانت شغالة وانت برا (تشخيص)
+    if (state == AppLifecycleState.resumed &&
+        autoScan &&
+        !busy &&
+        _lastTickAt != null &&
+        mounted) {
+      final ago = DateTime.now().difference(_lastTickAt!).inSeconds;
+      setState(
+        () => status = ago <= 30
+            ? 'المراقبة شغالة ✓ (آخر مرور على المجلد من $ago ثانية).'
+            : '⚠️ المراقبة كانت واقفة وانت برا التطبيق (آخر مرور من ${ago ~/ 60} دقيقة). النظام وقّف التطبيق في الخلفية.',
+      );
+    }
   }
 
   @override
   void dispose() {
     _autoTimer?.cancel();
-    openReqG.removeListener(_onOpenReqHome);
+    _dirBounceH?.cancel();
+    homeDirChangedG = null;
+    try {
+      _chan.invokeMethod('stopWatchDirs', {'tag': 'home'});
+    } catch (_) {}
     homeRunG = null;
     homeSumG = null;
     homeAutoG = false;
+    openReqG.removeListener(_onOpenReqHome);
     sharedDays.removeListener(_syncDays);
     wipeSignal.removeListener(_onWipe);
-    registryRev.removeListener(_onRegistry);
+    settingsResetSignal.removeListener(_onSettingsReset);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
-  }
-
-  // اتعدّلت الماكينات من الشاشة: نحدّث أرقام الإيصالات ونعيد بناء الإكسيل والـ PDF بالترتيب الجديد
-  void _onRegistry() {
-    if (!mounted || busy || processedItems.isEmpty) return;
-    for (final r in processedItems) {
-      refreshItemFromRegistry(r);
-    }
-    rebuildFiles();
-  }
-
-  // ───── فحص تلقائي: بيراقب الصور الجديدة ويفحصها لوحده (بيستنى لحد ما الصور تخلص تنزيل) ─────
-  String _scanSig() {
-    try {
-      final dirs = customDir != null ? [Directory(customDir!)] : findWhatsAppImageDirs();
-      final now = DateTime.now();
-      final cutoff = days < 0
-          ? DateTime(2000)
-          : DateTime(now.year, now.month, now.day).subtract(Duration(days: days));
-      var n = 0, size = 0, latest = 0;
-      for (final d in dirs) {
-        for (final e in d.listSync().whereType<File>()) {
-          final lower = e.path.toLowerCase();
-          if (!(lower.endsWith('.jpg') ||
-              lower.endsWith('.jpeg') ||
-              lower.endsWith('.png') ||
-              lower.endsWith('.webp'))) {
-            continue;
-          }
-          final b = baseName(e.path);
-          if (b.startsWith('.') || b.startsWith('dup_')) continue;
-          final fd = fileDate(e);
-          if (fd.isBefore(cutoff)) continue;
-          n++;
-          size += e.lengthSync();
-          final ms = fd.millisecondsSinceEpoch;
-          if (ms > latest) latest = ms;
-        }
-      }
-      return n == 0 ? '' : '$n:$size:$latest';
-    } catch (_) {
-      return '';
-    }
   }
 
   void _onOpenReqHome() {
@@ -5678,9 +10341,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     if (key != null) _openByKeyHome(key, 0);
   }
 
-  // بيفتح شاشة تعديل الإيصال اللي جه عنه الإشعار (لو الفحص لسه شغال بيستنى يخلص)
+  // بيفتح شاشة تعديل الإيصال اللي جه عنها الإشعار (لو الفحص لسه شغال بيستنى يخلص)
   Future<void> _openByKeyHome(String key, int tries) async {
     if (!mounted) return;
+    if (key.startsWith('sys:')) return;
     ReceiptItem? it;
     for (final e in processedItems) {
       if (e.key == key) {
@@ -5701,7 +10365,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   // ───── فحص تلقائي خفيف: بيفحص الملف الجديد بس وبيبعتلك إشعار بالنتيجة (من غير ما تفتح التطبيق) ─────
   // صور الفترة المحددة اللي لسه ما اتفحصتش (مفتاح كل ملف "الاسم:الحجم")، مرتبة بوقت التعديل
   Map<String, File> _quickCandidates() {
-    final dirs = customDir != null ? [Directory(customDir!)] : findWhatsAppImageDirs();
+    final dirs = customDir != null
+        ? [Directory(customDir!)]
+        : findWhatsAppImageDirs();
     final now = DateTime.now();
     final cutoff = days < 0
         ? DateTime(2000)
@@ -5756,25 +10422,58 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   Future<void> _watchService(bool on) async {
     try {
       if (on) {
-        await _chan.invokeMethod('startKeepAlive',
-            {'title': 'A2R POS', 'text': 'مراقبة الإيصالات الجديدة...'});
+        await _chan.invokeMethod('startKeepAlive', {
+          'title': kAppName,
+          'text': 'مراقبة الإيصالات الجديدة...',
+        });
       } else {
         await stopKeepAliveSafe();
       }
     } catch (_) {}
   }
 
+  Timer? _dirBounceH;
+
+  void _onNativeDirChangeH() {
+    if (!mounted || !autoScan) return;
+    _lastDirSig = '';
+    _autoTick();
+    _dirBounceH?.cancel();
+    _dirBounceH = Timer(const Duration(milliseconds: 1600), () {
+      _lastDirSig = '';
+      _autoTick();
+    });
+  }
+
   void _startAuto() {
     _autoTimer?.cancel();
+    _dirBounceH?.cancel();
     _quickPend = <String>{};
     _quickEnsureBaseline();
-    _autoTimer = Timer.periodic(const Duration(seconds: 2), (_) => _autoTick());
+    homeDirChangedG = _onNativeDirChangeH;
+    final dirs = customDir != null
+        ? [customDir!]
+        : findWhatsAppImageDirs().map((d) => d.path).toList();
+    try {
+      _chan.invokeMethod('watchDirs', {'tag': 'home', 'dirs': dirs});
+    } catch (_) {}
+    // مؤقت احتياطي كل 15 ثانية (المراقبة اللحظية عبر FileObserver في أندرويد)
+    _autoTimer = Timer.periodic(
+      const Duration(seconds: 15),
+      (_) => _autoTick(),
+    );
     _watchService(true);
   }
 
   void _stopAuto() {
     _autoTimer?.cancel();
     _autoTimer = null;
+    _dirBounceH?.cancel();
+    _dirBounceH = null;
+    homeDirChangedG = null;
+    try {
+      _chan.invokeMethod('stopWatchDirs', {'tag': 'home'});
+    } catch (_) {}
     _watchService(false);
   }
 
@@ -5785,8 +10484,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   // توقيع خفيف للمجلدات (وقت تعديل المجلد نفسه): لو ما اتغيرش مفيش داعي نلف على آلاف الملفات
   String _dirSig() {
     try {
-      final dirs = customDir != null ? [Directory(customDir!)] : findWhatsAppImageDirs();
-      return dirs.map((d) => '${d.path}:${d.statSync().modified.millisecondsSinceEpoch}').join('|');
+      final dirs = customDir != null
+          ? [Directory(customDir!)]
+          : findWhatsAppImageDirs();
+      return dirs
+          .map(
+            (d) => '${d.path}:${d.statSync().modified.millisecondsSinceEpoch}',
+          )
+          .join('|');
     } catch (_) {
       return '';
     }
@@ -5794,9 +10499,20 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   Future<void> _autoTick() async {
     _lastTickAt = DateTime.now();
-    if (!mounted || !autoScan || busy || _fullRunning || chainRunning || machBusyG || quickBusyG) return;
+    if (!mounted ||
+        !autoScan ||
+        busy ||
+        _fullRunning ||
+        chainRunning ||
+        machBusyG ||
+        quickBusyG)
+      return;
     final ds = _dirSig();
-    if (ds.isNotEmpty && ds == _lastDirSig && _quickPend.isEmpty && ++_idleTicks < 15) return; // فحص كامل كل 30 ثانية على الأقل
+    if (ds.isNotEmpty &&
+        ds == _lastDirSig &&
+        _quickPend.isEmpty &&
+        ++_idleTicks < 15)
+      return; // فحص كامل كل 30 ثانية على الأقل
     _idleTicks = 0;
     _lastDirSig = ds;
     if (!quickHasBaseline()) {
@@ -5816,7 +10532,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     if (ready.length > _kQuickBulk) {
       quickMarkSeen(ready.map((e) => e.key));
       _quickPend.removeAll(ready.map((e) => e.key));
-      await _quickNotify(['⚠️ ظهر ${ready.length} ملف مرة واحدة (غالباً الفترة أو الفولدر اتغيّر) - ما فحصتهمش تلقائي، افحصهم بإيدك']);
+      await _quickNotify([
+        '⚠️ ظهر ${ready.length} ملف مرة واحدة (غالباً الفترة أو الفولدر اتغيّر) - ما فحصتهمش تلقائي، افحصهم بإيدك',
+      ]);
       return;
     }
     await _liteScan(ready);
@@ -5828,6 +10546,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     if (quickBusyG) return;
     quickBusyG = true;
     final lines = <String>[];
+    final badKeys = <String>[]; // v101: الكروت اللي عليها ⚠️ في الإشعار ده
     String? openKey;
     var openBad = false;
     try {
@@ -5847,40 +10566,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         if (l != null) {
           lines.add(l);
           final isBad = l.startsWith('⚠️');
+          if (isBad) badKeys.add(it.key);
           if (openKey == null || (isBad && !openBad)) {
             openKey = it.key;
             openBad = isBad;
           }
-        }
-      }
-      // صور السيستم الجديدة (A2R Operations Console): مش باتش فمش في processedItems، فبنعمل لها سطر إشعار لوحدها
-      final newNames = ready.map((e) => baseName(e.value.path)).toSet();
-      for (final sy in sysReads) {
-        if (!newNames.contains(sy.file)) continue;
-        final t = sy.tid != null ? terminals[tidAlias[sy.tid!] ?? sy.tid!] : null;
-        final label = t != null ? 'ماكينة ${t.orderNum} - ${t.unitName}' : (sy.tid != null ? 'ترمنل ${sy.tid}' : sy.file);
-        if (sy.amount == null) {
-          lines.add('⚠️ صورة سيستم ($label): مش قادر أقرا المبلغ - راجعها');
-          continue;
-        }
-        var tot = 0.0;
-        var has = false;
-        if (t != null) {
-          for (final x in processedItems) {
-            if (x.counts && x.amount > 0 && x.orderNum == t.orderNum) {
-              tot += x.amount;
-              has = true;
-            }
-          }
-        }
-        final amt = sy.amount!.toStringAsFixed(2);
-        if (!has) {
-          lines.add('🖥️ صورة سيستم $label: $amt ج.م (لسه مفيش باتش للمقارنة)');
-        } else {
-          final d = round2(tot - sy.amount!);
-          lines.add(d == 0
-              ? '✅ صورة سيستم $label: $amt ج.م - مطابق للباتشات'
-              : '⚠️ صورة سيستم $label: $amt ج.م - فرق ${d.toStringAsFixed(2)} عن مجموع الباتشات');
         }
       }
     } catch (e) {
@@ -5888,7 +10578,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     } finally {
       quickBusyG = false;
     }
-    if (lines.isNotEmpty) await _quickNotify(lines, openKey: openKey);
+    // سطر «فشل الفحص» مالوش كارت يتوافق عليه: التنبيه ده بيفضل لحد ما تفتح السجل
+    final failLine = lines.any((l) => l.startsWith('⚠️ فشل الفحص'));
+    if (lines.isNotEmpty) {
+      await _quickNotify(
+        lines,
+        openKey: openKey,
+        badKeys: failLine ? const <String>[] : badKeys,
+      );
+    }
   }
 
   // سطر النتيجة لكل إيصال جديد (من نتيجة فحص التقفيل نفسها)
@@ -5897,21 +10595,25 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final name = baseName(it.path);
     if (it.ignoredDoc) return '⚠️ $name: شكله إيصال دفع/مستند مش باتش - راجعه';
     final label = it.orderNum != null
-        ? 'ماكينة ${it.orderNum}${it.suffix != null ? ' (باتش ${it.suffix})' : ''}${it.unitName != null ? ' - ${it.unitName}' : ''}'
+        ? '${machineLabel(it.orderNum, it.unitName)}${it.suffix != null ? ' (باتش ${it.suffix})' : ''}'
         : (it.unitName ?? name);
     final why = <String>[];
     if (it.reprintSummary) why.add('REPRINT/SUMMARY (إعادة طباعة/ملخص)');
-    if (it.missingBatchClosed && !it.reprintSummary) why.add('مش مكتوب BATCH CLOSED');
+    if (it.missingBatchClosed && !it.reprintSummary)
+      why.add('مش مكتوب BATCH CLOSED');
     if (it.row == null) {
       why.add('الماكينة/الوحدة مش معروفة');
     } else if (it.weakId) {
       why.add('الماكينة اتحددت تلقائي - اتأكد منها');
     }
-    if (it.how == 'extra-batch') why.add('الماكينة ظهرت قبل كده بمبلغ مختلف - اتحسبت باتش إضافي');
+    if (it.how == 'extra-batch')
+      why.add('الماكينة ظهرت قبل كده بمبلغ مختلف - اتحسبت باتش إضافي');
     if (it.amount <= 0) {
       why.add('مش قادر أقرا المبلغ');
     } else if (it.alt != null) {
-      why.add('قراءتين مختلفتين للمبلغ (${it.amount.toStringAsFixed(2)} و ${it.alt!.toStringAsFixed(2)})');
+      why.add(
+        'قراءتين مختلفتين للمبلغ (${it.amount.toStringAsFixed(2)} و ${it.alt!.toStringAsFixed(2)})',
+      );
     } else if (!it.ok) {
       why.add('المبلغ غير مؤكد');
     }
@@ -5924,29 +10626,38 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   // لو التطبيق على الشاشة: SnackBar. غير كده: إشعار. ودايماً آخر نتيجة في مربع الحالة.
-  Future<void> _quickNotify(List<String> lines, {String? openKey}) async {
+  Future<void> _quickNotify(
+    List<String> lines, {
+    String? openKey,
+    List<String> badKeys = const <String>[],
+  }) async {
     final text = lines.join('\n');
     final bad = lines.any((l) => l.startsWith('⚠️'));
     final now = DateTime.now();
-    final hm = '${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}';
+    final hm =
+        '${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}';
     if (mounted && !busy) {
       setState(() => status = 'آخر فحص تلقائي ($hm):\n$text');
     }
     // داخل التطبيق: SnackBar لو التطبيق ظاهر، وإشعار التليفون دايماً (ظاهر أو لأ)
     if (mounted && _life == AppLifecycleState.resumed) {
       try {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: w.Text(tr(text)),
-          duration: Duration(seconds: bad ? 8 : 4),
-        ));
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: w.Text(tr(text)),
+            duration: Duration(seconds: bad ? 8 : 4),
+          ),
+        );
       } catch (_) {}
     }
     await postAutoNotify(
       tab: 'home',
-      title: '${bad ? '⚠️' : '✅'} A2R POS - فحص تلقائي${lines.length > 1 ? ' (${lines.length} ملفات)' : ''}',
+      title:
+          '${bad ? '⚠️' : '✅'} A2R POS - فحص تلقائي${lines.length > 1 ? ' (${lines.length} ملفات)' : ''}',
       text: text,
       bad: bad,
       openKey: openKey,
+      badKeys: badKeys,
     );
   }
 
@@ -5966,33 +10677,72 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       if (!mounted || !autoScan) return;
       _startAuto();
       if (!busy) {
-        setState(() => status = 'الفحص التلقائي شغال: أي إيصال جديد هيتفحص لوحده وهيجيلك إشعار بالنتيجة.');
+        setState(
+          () => status = 'الفحص التلقائي شغال: أي إيصال جديد هيتفحص لوحده وهيجيلك إشعار بالنتيجة.',
+        );
       }
     } else {
       _stopAuto();
     }
   }
 
-  String _periodLabel() => days == 0 ? 'اليوم' : days == 1 ? 'يومين' : days == 2 ? '3 أيام' : 'الكل';
+  String _periodLabel() => days == 0
+      ? 'اليوم'
+      : days == 1
+      ? 'يومين'
+      : days == 2
+      ? '3 أيام'
+      : 'الكل';
 
   Widget _statsRow() {
     final counted = processedItems
-        .where((e) => !e.userExcluded && !e.ignoredDoc && e.ign != 'drop' && e.amount > 0)
+        .where(
+          (e) =>
+              !e.userExcluded &&
+              !e.ignoredDoc &&
+              e.ign != 'drop' &&
+              e.amount > 0,
+        )
         .toList();
     final total = counted.fold<double>(0, (a, e) => a + e.amount);
-    final rv = processedItems.where((e) => e.needsReview).length;
-    return Row(
-      children: [
-        _statCard(Icons.receipt_long, 'إيصالات', '${counted.length}', Colors.blue),
-        _statCard(Icons.payments, 'الإجمالي', total.toStringAsFixed(2), Colors.green),
-        _statCard(Icons.warning_amber, 'ناقص', '${missingTerminals.length}', Colors.amber),
-        _statCard(Icons.fact_check, 'مراجعة', '$rv', Colors.orange),
+    final rv =
+        processedItems.where((e) => e.needsReview).length;
+    return _statHero(
+      context,
+      Icons.payments_outlined,
+      'الإجمالي',
+      total.toStringAsFixed(2),
+      [
+        _statChip(
+          Icons.receipt_long,
+          'إيصالات',
+          '${counted.length}',
+          Colors.blueGrey,
+        ),
+        _statChip(
+          Icons.warning_amber_rounded,
+          'ناقص',
+          '${missingTerminals.length}',
+          Colors.amber,
+          onTap: missingTerminals.isEmpty ? null : openClosingReport,
+        ),
+        _statChip(
+          Icons.fact_check_outlined,
+          'مراجعة',
+          '$rv',
+          kReviewTone,
+          onTap: rv == 0 ? null : openReview,
+        ),
       ],
     );
   }
 
-  Widget _quickBtn(IconData icon, String label, VoidCallback? onTap) =>
-      _quickBtnG(context, icon, label, onTap);
+  Widget _quickBtn(
+    IconData icon,
+    String label,
+    VoidCallback? onTap, {
+    bool primary = false,
+  }) => _quickBtnG(context, icon, label, onTap, primary: primary);
 
   Future<void> pickFolder() async {
     final perm = await Permission.manageExternalStorage.request();
@@ -6040,15 +10790,25 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   Future<void> pickManualImages() async {
     try {
-      var paths = await pickFilesViaChooser(context,
-          mime: 'image/*', title: 'اختر تطبيق المعرض', prefKey: 'defImage');
+      final paths = await pickFilesViaChooser(
+        context,
+        mime: 'image/*',
+        title: 'اختر تطبيق المعرض',
+        prefKey: 'defImage',
+      );
       if (paths == null) {
-        final result = await FilePicker.pickFiles(type: FileType.image);
-        if (result.isNotEmpty) {
-          paths = result.map((f) => f.path).whereType<String>().toList();
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: w.Text(
+                'منتقي الصور مش متاح في النسخة دي (الجزء الـ native ناقص).',
+              ),
+            ),
+          );
         }
+        return;
       }
-      if (paths != null && paths.isNotEmpty) await runFullPipeline(manualPaths: paths);
+      if (paths.isNotEmpty) await runFullPipeline(manualPaths: paths);
     } catch (e) {
       _dbg('pickManualImages error: $e');
     }
@@ -6083,12 +10843,21 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final files = <XFile>[if (x != null) XFile(x), if (p != null) XFile(p)];
     if (files.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('لم يتم إنشاء ملفات بعد لمشاركتها.')),
+        SnackBar(
+          content: Text(
+            reviewHold
+                ? 'خلّص مراجعة الإيصالات اللي عليها ⚠️ الأول، وبعدها الإكسيل والـ PDF هيتعملوا.'
+                : 'لم يتم إنشاء ملفات بعد لمشاركتها.',
+          ),
+        ),
       );
       return;
     }
-    if (!await confirmSend(context,
-        review: processedItems.where((e) => e.needsReview).length, missing: missingTerminals.length)) {
+    if (!await confirmSend(
+      context,
+      review: processedItems.where((e) => e.needsReview).length,
+      missing: missingTerminals.length,
+    )) {
       return;
     }
     await Share.shareXFiles(files, text: 'تقرير الإيصالات');
@@ -6096,20 +10865,26 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   // أحدث ملف إخراج (إكسيل/PDF): من آخر معالجة، أو آخر ملف "نتيجة ..." في فولدر الإخراج
   String? latestOutput(String ext) {
+    // لسه فيه إيصالات محتاجة مراجعة: ما نعرضش ملف قديم ممكن يكون إجمالياته غلط
+    if (ext == '.pdf' &&
+        pendingPdfImageChoices(processedItems.where((r) => r.counts))
+            .isNotEmpty)
+      return null;
+    if (reviewHold &&
+        (ext == '.xlsx' ? kHoldExcelUntilReviewed : kHoldPdfUntilReviewed))
+      return null;
     final cur = ext == '.xlsx' ? standardXlsxPath : generatedPdfPath;
     if (cur != null && File(cur).existsSync()) return cur;
     try {
       final d = Directory(outputDir);
       if (!d.existsSync()) return null;
-      final fs = d
-          .listSync()
-          .whereType<File>()
-          .where((f) {
+      final fs =
+          d.listSync().whereType<File>().where((f) {
             final n = _normAr(baseName(f.path));
-            return n.endsWith(ext) && _isOutputFileName(baseName(f.path));
-          })
-          .toList()
-        ..sort((a, b) => b.lastModifiedSync().compareTo(a.lastModifiedSync()));
+            return n.endsWith(ext) && n.contains('نتيجه');
+          }).toList()..sort(
+            (a, b) => b.lastModifiedSync().compareTo(a.lastModifiedSync()),
+          );
       return fs.isEmpty ? null : fs.first.path;
     } catch (_) {
       return null;
@@ -6124,13 +10899,16 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       return;
     }
     try {
-      final ok = await _chan.invokeMethod<bool>('openFile', {'path': path, 'mime': mime});
+      final ok = await _chan.invokeMethod<bool>('openFile', {
+        'path': path,
+        'mime': mime,
+      });
       if (ok == true) return;
     } catch (_) {}
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('مفيش برنامج يفتح الملف ده.')),
-    );
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(const SnackBar(content: Text('مفيش برنامج يفتح الملف ده.')));
   }
 
   bool _isAppOutput(String path) {
@@ -6138,7 +10916,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final l = n.toLowerCase();
     return n == 'review_report.txt' ||
         n == 'ocr_debug.txt' ||
-        _isOutputFileName(n);
+        ((l.endsWith('.xlsx') || l.endsWith('.pdf')) &&
+            _isOutName(n));
   }
 
   Future<bool> _confirm(String title, String body) async {
@@ -6148,8 +10927,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         title: Text(title),
         content: Text(body),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')),
-          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('مسح')),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('إلغاء'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('مسح'),
+          ),
         ],
       ),
     );
@@ -6203,14 +10988,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       Directory('$baseDir/.scans').deleteSync(recursive: true);
     } catch (_) {}
     await clearScanCache();
+    deleteClosingState();
     setState(() {
       processedItems.clear();
-      sysReads.clear();
       missingTerminals = [];
       warnings.clear();
       standardXlsxPath = null;
       generatedPdfPath = null;
       extraPdfPaths = [];
+      reviewHold = false;
       status = 'تم مسح $n ملف.';
     });
   }
@@ -6225,7 +11011,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
     final changed = await Navigator.push<bool>(
       context,
-      MaterialPageRoute(builder: (_) => ReviewPage(items: list, allItems: processedItems)),
+      MaterialPageRoute(
+        builder: (_) => ReviewPage(
+          items: list,
+          allItems: processedItems,
+        ),
+      ),
     );
     if (changed == true) {
       await _refresh();
@@ -6236,16 +11027,237 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   // القلم: شاشة كاملة فيها الإيصال بزوم + تعديل المبلغ والماكينة
   Future<void> editReceipt(ReceiptItem item) async {
+    // القايمة اللي ظاهرة قدامك (بنفس الفلتر والبحث والترتيب) علشان تسحب يمين/شمال بين الباتشات
+    final rvCount = processedItems.where((e) => e.needsReview).length;
+    var list = _visibleItems(reviewOnly && rvCount > 0);
+    var at = list.indexOf(item);
+    if (at < 0) {
+      list = List<ReceiptItem>.from(processedItems);
+      at = list.indexOf(item);
+    }
+    if (at < 0) {
+      list = [item];
+      at = 0;
+    }
     final changed = await Navigator.push<bool>(
       context,
       MaterialPageRoute(
-        builder: (_) => ReviewPage(items: [item], allItems: processedItems, single: true),
+        builder: (_) => ReviewPage(
+          items: list,
+          allItems: processedItems,
+          single: true,
+          initialIndex: at,
+        ),
       ),
     );
     if (changed == true) {
       await _refresh();
     } else if (mounted) {
       setState(() {});
+    }
+  }
+
+  // إعادة قراءة الترمنل يدوي (من قايمة التلات نقط): بيجرّب الصورة زي ما هي، محسّنة، ومدوّرة
+  // الاتجاهات الأربعة. لو لقى ترمنل معروف بيثبّته للباتش ويدوّر الصورة لو لزم.
+  Future<void> reReadTerminal(ReceiptItem item) async {
+    if (busy) return;
+    final msg = ScaffoldMessenger.of(context);
+    msg.hideCurrentSnackBar();
+    msg.showSnackBar(
+      SnackBar(
+        duration: const Duration(seconds: 30),
+        content: w.Text(
+          _l(context, 'بعيد قراءة الترمنل...', 'Re-reading terminal...'),
+        ),
+      ),
+    );
+    final recognizer = TextRecognizer(script: TextRecognitionScript.latin);
+    Analysis? found;
+    var foundDeg = 0;
+    try {
+      Directory(tmpDir).createSync(recursive: true);
+      for (final deg in const [0, 90, 270, 180]) {
+        for (final enhance in const [false, true]) {
+          final tp = '$tmpDir/retid_$deg.jpg';
+          try {
+            if (!await fixImageAsync(item.path, tp, deg)) continue;
+            var rp = tp;
+            if (enhance) {
+              rp = '$tmpDir/retid_${deg}_enh.jpg';
+              await enhanceImageAsync(tp, rp);
+            }
+            final res = await recognizer.processImage(
+              InputImage.fromFilePath(rp),
+            );
+            final a = analyzeLines(toLines(res));
+            if (a.tid == null ||
+                a.how == 'name/merchant' ||
+                terminals[a.tid] == null)
+              continue;
+            // لازم نفس الوحدة اللي التطبيق حدّدها قبل كده (لو كانت متحددة)
+            if (item.row != null && terminals[a.tid]!.excelRow != item.row)
+              continue;
+            found = a;
+            foundDeg = deg;
+            break;
+          } catch (_) {}
+        }
+        if (found != null) break;
+      }
+    } finally {
+      await recognizer.close();
+    }
+    if (!mounted) return;
+    msg.hideCurrentSnackBar();
+    final f = found;
+    if (f == null) {
+      msg.showSnackBar(
+        SnackBar(
+          content: w.Text(
+            _l(
+              context,
+              'مقدرتش أقرا الترمنل. افتح الباتش واختار الماكينة يدوي.',
+              'Could not read the terminal. Open the batch and pick the machine manually.',
+            ),
+          ),
+        ),
+      );
+      return;
+    }
+    final info = terminals[f.tid]!;
+    final clash = processedItems.any(
+      (x) =>
+          x != item &&
+          x.counts &&
+          x.suffix == null &&
+          x.tid == f.tid &&
+          x.orderNum == info.orderNum,
+    );
+    if (clash) {
+      msg.showSnackBar(
+        SnackBar(
+          content: w.Text(
+            _l(
+              context,
+              'الترمنل ${f.tid} (ماكينة ${info.orderNum}) اتقرا، بس ماكينة ${info.orderNum} موجودة في إيصال تاني. افتح الباتش وراجعه.',
+              'Terminal ${f.tid} (machine ${info.orderNum}) was read, but that machine is already used by another receipt. Open the batch to review.',
+            ),
+          ),
+        ),
+      );
+      return;
+    }
+    if (foundDeg != 0) {
+      try {
+        await fixImageAsync(item.path, item.path, foundDeg);
+        await FileImage(File(item.path)).evict();
+        imageCache.clear();
+      } catch (_) {}
+    }
+    item.tid = f.tid;
+    item.orderNum = info.orderNum;
+    item.row = info.excelRow;
+    item.unitName = info.unitName;
+    item.how = 'terminal';
+    saveFix(item);
+    msg.showSnackBar(
+      SnackBar(
+        content: w.Text(
+          _l(
+            context,
+            '✅ الترمنل ${f.tid} - ماكينة ${info.orderNum} (${info.unitName})',
+            '✅ Terminal ${f.tid} - machine ${info.orderNum} (${info.unitName})',
+          ),
+        ),
+      ),
+    );
+    await _refresh();
+  }
+
+  // إعادة فحص صورة واحدة بس (تمسح كاش الصورة دي فقط وتعيد قراءتها بدون مسح باقي الكاش)
+  Future<void> rescanSingleReceipt(ReceiptItem item) async {
+    if (busy) return;
+    final msg = ScaffoldMessenger.of(context);
+    msg.hideCurrentSnackBar();
+    msg.showSnackBar(
+      SnackBar(
+        duration: const Duration(seconds: 30),
+        content: w.Text(
+          _l(context, 'جاري إعادة فحص الصورة...', 'Rescanning image...'),
+        ),
+      ),
+    );
+    await loadScanCache();
+    if (item.key.isNotEmpty) {
+      _scanCache.remove(item.key);
+      await saveScanCache();
+    }
+    final rec = TextRecognizer(script: TextRecognitionScript.latin);
+    try {
+      Directory(tmpDir).createSync(recursive: true);
+      final res = await rec.processImage(InputImage.fromFilePath(item.path));
+      final a = analyzeLines(toLines(res));
+      double? alt;
+      var hasBatchClosed = _hasBatchClosedText(res.text);
+      var hasReprint = RegExp(
+        r'REPRINT|SUMMARY|DUPLICATE',
+        caseSensitive: false,
+      ).hasMatch(res.text.toUpperCase());
+      if (_needSecondRead(a, res.text, hasReprint)) {
+        try {
+          final ep = '$tmpDir/rescan_enh.jpg';
+          await enhanceImageAsync(item.path, ep);
+          final res2 = await rec.processImage(InputImage.fromFilePath(ep));
+          final a2 = analyzeLines(toLines(res2));
+          if (_hasBatchClosedText(res2.text)) hasBatchClosed = true;
+          if (RegExp(
+            r'REPRINT|SUMMARY|DUPLICATE',
+            caseSensitive: false,
+          ).hasMatch(res2.text.toUpperCase()))
+            hasReprint = true;
+          alt = mergeSecondRead(a, a2);
+        } catch (_) {}
+      }
+      item.tid = a.tid;
+      item.orderNum = a.tid != null ? terminals[a.tid]?.orderNum : null;
+      item.row = a.row;
+      item.unitName = a.unitName;
+      item.amount = a.val;
+      item.date = a.date ?? item.date;
+      item.ok = a.ok;
+      item.how = a.how;
+      item.batches = a.batches;
+      item.alt = alt;
+      item.txn = a.txn;
+      item.cands = a.cands;
+      item.multiNote = a.multiNote;
+      item.reprintSummary = hasReprint;
+      item.missingBatchClosed = !hasBatchClosed;
+      if (item.key.isNotEmpty) {
+        _cachePut(item.key, _receiptToCache(item, null));
+        await saveScanCache();
+      }
+      if (!mounted) return;
+      msg.hideCurrentSnackBar();
+      msg.showSnackBar(
+        SnackBar(
+          content: w.Text(
+            _l(
+              context,
+              '✅ تم إعادة الفحص: ${item.amount.toStringAsFixed(2)} ج.م',
+              '✅ Rescanned: ${item.amount.toStringAsFixed(2)} EGP',
+            ),
+          ),
+        ),
+      );
+      await _refresh();
+    } catch (e) {
+      if (mounted) {
+        msg.hideCurrentSnackBar();
+        msg.showSnackBar(SnackBar(content: w.Text('فشل إعادة الفحص: $e')));
+      }
+    } finally {
+      await rec.close();
     }
   }
 
@@ -6264,124 +11276,31 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final moved = await transferFilesViaPicker(context, paths.toSet().toList());
     if (moved == null || !mounted) return;
     setState(() {
-      if (moved[standardXlsxPath] != null) standardXlsxPath = moved[standardXlsxPath];
-      if (moved[generatedPdfPath] != null) generatedPdfPath = moved[generatedPdfPath];
+      if (moved[standardXlsxPath] != null)
+        standardXlsxPath = moved[standardXlsxPath];
+      if (moved[generatedPdfPath] != null)
+        generatedPdfPath = moved[generatedPdfPath];
       extraPdfPaths = extraPdfPaths.map((p) => moved[p] ?? p).toList();
     });
-  }
-
-  Future<void> shareStandardFiles() async {
-    final files = <XFile>[];
-    if (standardXlsxPath != null && File(standardXlsxPath!).existsSync()) {
-      files.add(XFile(standardXlsxPath!));
-    }
-    if (generatedPdfPath != null && File(generatedPdfPath!).existsSync()) {
-      files.add(XFile(generatedPdfPath!));
-    }
-    for (final p in extraPdfPaths) {
-      if (File(p).existsSync()) files.add(XFile(p));
-    }
-    if (files.isNotEmpty) {
-      if (!await confirmSend(context,
-          review: processedItems.where((e) => e.needsReview).length, missing: missingTerminals.length)) {
-        return;
-      }
-      await Share.shareXFiles(files, text: 'تقرير الإيصالات (الرسمي)');
-    } else {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('لم يتم إنشاء ملفات بعد لمشاركتها.')),
-      );
-    }
-  }
-
-  Future<void> shareAdvancedFile() async {
-    final files = <XFile>[];
-    for (final p in ['$outputDir/review_report.txt', '$outputDir/ocr_debug.txt']) {
-      if (File(p).existsSync()) files.add(XFile(p));
-    }
-    if (files.isNotEmpty) {
-      await Share.shareXFiles(files, text: 'لوج التقفيل (تقرير المراجعة + OCR)');
-    } else {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('ملفات المراجعة غير متاحة حالياً.')),
-      );
-    }
-  }
-
-  Future<void> editReceiptDialog(ReceiptItem item) async {
-    final amtController = TextEditingController(text: item.amount.toStringAsFixed(2));
-    int? selectedOrder = item.orderNum;
-
-    await showDialog(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDlgState) => AlertDialog(
-          title: const Text('تعديل بيانات الإيصال'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Image.file(File(item.path), height: 160, fit: BoxFit.contain),
-                const SizedBox(height: 8),
-                TextField(
-                  controller: amtController,
-                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                  decoration: InputDecoration(labelText: tr('المبلغ الإجمالي')),
-                ),
-                const SizedBox(height: 8),
-                DropdownButtonFormField<int>(
-                  value: selectedOrder,
-                  hint: const Text('اختر الماكينة'),
-                  items: [
-                    for (final i in machineNums())
-                      DropdownMenuItem(
-                        value: i,
-                        child: Text(machineLabel(i)),
-                      ),
-                  ],
-                  onChanged: (v) => setDlgState(() => selectedOrder = v),
-                ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
-            FilledButton(
-              onPressed: () {
-                final newAmt = double.tryParse(amtController.text) ?? item.amount;
-                setState(() {
-                  item.amount = round2(newAmt);
-                  item.batches = [item.amount];
-                  item.ok = true;
-                  item.alt = null;
-                  item.how = 'manual';
-                  if (selectedOrder != null) {
-                    item.orderNum = selectedOrder;
-                    item.tid = numToTid[selectedOrder];
-                    item.row = terminals[item.tid]!.excelRow;
-                    item.unitName = terminals[item.tid]!.unitName;
-                  }
-                });
-                saveFix(item);
-                Navigator.pop(ctx);
-                rebuildFiles();
-              },
-              child: const Text('حفظ وتحديث الملفات'),
-            ),
-          ],
-        ),
-      ),
-    );
   }
 
   // ملخص العد (زي رسالة "اكتمل العد" في إيصالات الدفع): صور، اتسمّى، إجمالي
   String _countLine() {
     final counted = processedItems
-        .where((e) => !e.userExcluded && !e.ignoredDoc && e.ign != 'drop' && e.amount > 0)
+        .where(
+          (e) =>
+              !e.userExcluded &&
+              !e.ignoredDoc &&
+              e.ign != 'drop' &&
+              e.amount > 0,
+        )
         .toList();
     final total = counted.fold<double>(0, (a, e) => a + e.amount);
-    final named = processedItems.where((e) => e.tid != null && e.orderNum != null && !e.userExcluded).length;
-    final rv = processedItems.where((e) => e.needsReview).length;
+    final named = processedItems
+        .where((e) => e.tid != null && e.orderNum != null && !e.userExcluded)
+        .length;
+    final rv =
+        processedItems.where((e) => e.needsReview).length;
     return '${processedItems.length} صورة، $named اتسمّى، إجمالي ${total.toStringAsFixed(2)}'
         '${missingTerminals.isNotEmpty ? ' (ناقص ${missingTerminals.length} ماكينة)' : ''}'
         '${rv > 0 ? ' ($rv للمراجعة)' : ''}';
@@ -6397,8 +11316,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         title: const Text('الباقي صح'),
         content: Text('هتعلّم ${list.length} إيصال على إنهم صح؟'),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('لا')),
-          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('تمام')),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('لا'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('تمام'),
+          ),
         ],
       ),
     );
@@ -6427,28 +11352,48 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
     await _refresh();
     if (skipped > 0 && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: w.Text(_l(context, '$skipped إيصال ناقصه مبلغ أو ماكينة، كمّلهم من القلم.',
-              '$skipped receipt(s) are missing an amount or machine; fill them in with the pencil.'))));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: w.Text(
+            _l(
+              context,
+              '$skipped إيصال ناقصه مبلغ أو ماكينة، كمّلهم من القلم.',
+              '$skipped receipt(s) are missing an amount or machine; fill them in with the pencil.',
+            ),
+          ),
+        ),
+      );
     }
   }
 
   Future<void> shareOneReceipt(ReceiptItem item) async {
     if (!File(item.path).existsSync()) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('الصورة مش موجودة.')),
-      );
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('الصورة مش موجودة.')));
       return;
     }
-    await Share.shareXFiles([XFile(item.path)],
-        text: item.orderNum != null ? 'ماكينة ${item.orderNum}' : baseName(item.path));
+    await Share.shareXFiles(
+      [XFile(item.path)],
+      text: item.orderNum != null
+          ? machineLabel(item.orderNum, item.unitName)
+          : baseName(item.path),
+    );
   }
 
   Future<void> rebuildFiles({bool lite = false}) async {
-    setState(() => status = lite ? 'جاري تحديث النتائج (فحص خفيف)...' : 'جاري توليد الملفات وتحديث الشيتات...');
+    setState(
+      () => status = lite
+          ? 'جاري تحديث النتائج (فحص خفيف)...'
+          : 'جاري توليد الملفات وتحديث الشيتات...',
+    );
+    // سجل الماكينات: الماكينات الجديدة بتتحط جنب وحدتها، وكل إيصال بياخد رقمه/وحدته من السجل الحالي
+    regroupNewMachines();
     for (final r in processedItems) {
-      refreshItemFromRegistry(r); // الإجماليات بتتجمّع بالوحدة: لازم رقم الوحدة يبقى من السجل الحالي
+      refreshItemFromRegistry(r);
     }
+    final regNote = registryWarnings.isEmpty
+        ? ''
+        : '\n🆕 سجل الماكينات:\n${registryWarnings.map((e) => '• $e').join('\n')}';
     final dateCounts = <String, int>{};
     for (final r in processedItems) {
       if (r.date != null) {
@@ -6457,7 +11402,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
     String reportDate = "اليوم";
     if (dateCounts.isNotEmpty) {
-      reportDate = dateCounts.entries.reduce((a, b) => a.value > b.value ? a : b).key;
+      reportDate = dateCounts.entries
+          .reduce((a, b) => a.value > b.value ? a : b)
+          .key;
     }
 
     // 1. ملفات الـ PDF المجمعة: واحد ليوم التقفيل، وواحد لكل يوم تاني لو فيه إيصالات بتاريخ مختلف
@@ -6477,64 +11424,71 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
     // الفحص الخفيف: نفس الحسابات (الناقص + التقرير + غير المعتاد) من غير بناء الـ PDF ولا الإكسيل
     if (lite) {
-      final ignoreL = <int>{};
-      try {
-        for (final m in RegExp(r'\d+').allMatches(File('$baseDir/ignore.txt').readAsStringSync())) {
-          ignoreL.add(int.parse(m.group(0)!));
-        }
-      } catch (_) {}
-      final foundL = mainItems.where((e) => e.amount > 0).map((e) => e.orderNum).whereType<int>().toSet();
+      final ignoreL = loadIgnoredMachines();
+      final foundL = mainItems
+          .where((e) => e.amount > 0)
+          .map((e) => e.orderNum)
+          .whereType<int>()
+          .toSet();
       missingTerminals = [
-        for (final i in expectedMachineNums())
-          if (!foundL.contains(i) && !ignoreL.contains(i)) i
+        for (var i = 1; i <= machineCount; i++)
+          if (numToTid[i] != null &&
+              !(terminals[numToTid[i]]?.spare ?? true) &&
+              !foundL.contains(i) &&
+              !ignoreL.contains(i))
+            i,
       ];
       writeReport(reportDate);
-      setState(() => status = 'تم فحص خفيف: ${_countLine()}\n'
-          '• من غير بناء الإكسيل والـ PDF (اضغط "فحص التقفيل" لبنائهم).' +
-          (sourceNote.isEmpty ? '' : '\n$sourceNote'));
+      reviewHold =
+          processedItems.any((e) => e.needsReview) &&
+          (kHoldExcelUntilReviewed || kHoldPdfUntilReviewed);
+      _saveClosing(force: true);
+      setState(
+        () => status =
+            'تم فحص خفيف: ${_countLine()}\n'
+                '• من غير بناء الإكسيل والـ PDF (اضغط "فحص التقفيل" لبنائهم).' +
+            (sourceNote.isEmpty ? '' : '\n$sourceNote') +
+            regNote,
+      );
       return;
     }
-    var pageNo = 0;
-    Future<bool> buildPdf(List<ReceiptItem> items, File out) async {
-      final pdf = pw.Document();
-      var pages = 0;
-      for (final r in items) {
-        pageNo++;
-        if (!File(r.path).existsSync()) continue;
-        setState(() => status = 'جاري تجهيز صفحات الـ PDF ($pageNo / ${processedItems.length})...');
-        // سكانر: قص الباتش بس + فرد المنظور + تحسين. لو فشل نستخدم الصورة الأصلية.
-        var srcs = <String>[];
-        try {
-          srcs = await scanReceiptAsync(r.path);
-        } catch (_) {}
-        if (srcs.isEmpty) srcs = <String>[r.path];
-        for (final p in srcs) {
-          try {
-            final imgWidget = pw.MemoryImage(File(p).readAsBytesSync());
-            pdf.addPage(
-              pw.Page(
-                pageFormat: PdfPageFormat.a4,
-                margin: const pw.EdgeInsets.all(20),
-                build: (pw.Context ctx) =>
-                    pw.Center(child: pw.Image(imgWidget, fit: pw.BoxFit.contain)),
-              ),
-            );
-            pages++;
-          } catch (_) {}
-        }
-      }
-      if (pages == 0) return false;
-      await out.writeAsBytes(await pdf.save());
-      return true;
-    }
+    // الإكسيل والـ PDF مبيتعملوش لحد ما كل الإيصالات اللي محتاجة مراجعة تتصحح
+    // (باتش غلط / ماكينة أو مبلغ مش متحدد / مكرر مشكوك فيه / تاريخ مختلف...)
+    final pendingRv = processedItems.where((e) => e.needsReview).toList();
+    final holdXlsx = kHoldExcelUntilReviewed && pendingRv.isNotEmpty;
+    final imageChoices = pendingPdfImageChoices([
+      ...mainItems,
+      for (final v in otherByDate.values) ...v,
+    ]);
+    final financialPdfHold = kHoldPdfUntilReviewed && pendingRv.isNotEmpty;
+    final holdPdf = financialPdfHold || imageChoices.isNotEmpty;
+    reviewHold = holdXlsx || financialPdfHold;
+    Future<String?> buildPdf(
+      List<ReceiptItem> items,
+      File out,
+    ) => buildReceiptPdf(
+      items,
+      out,
+      onProgress: (n) {
+        if (mounted)
+          setState(
+            () => status =
+                'جاري تجهيز صفحات الـ PDF ($n / ${processedItems.length})...',
+          );
+      },
+    );
 
-    final pdfOutFile = File('$outputDir/نتيجة $reportDate.pdf');
-    await buildPdf(mainItems, pdfOutFile);
-    generatedPdfPath = pdfOutFile.path;
+    final pdfOutFile = File('$outputDir/$kOutPrefix $reportDate.pdf');
     extraPdfPaths = [];
-    for (final e in otherByDate.entries) {
-      final f = File('$outputDir/نتيجة ${e.key}.pdf');
-      if (await buildPdf(e.value, f)) extraPdfPaths.add(f.path);
+    if (holdPdf) {
+      generatedPdfPath = null;
+    } else {
+      generatedPdfPath = await buildPdf(mainItems, pdfOutFile);
+      for (final e in otherByDate.entries) {
+        final f = File('$outputDir/$kOutPrefix ${e.key}.pdf');
+        final selected = await buildPdf(e.value, f);
+        if (selected != null) extraPdfPaths.add(selected);
+      }
     }
 
     // حساب إجماليات كل وحدة
@@ -6552,13 +11506,17 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             .add('${item.orderNum ?? item.tid ?? item.path}');
       }
     }
-    final unitCounts = <int, int>{for (final e in unitDevices.entries) e.key: e.value.length};
+    final unitCounts = <int, int>{
+      for (final e in unitDevices.entries) e.key: e.value.length,
+    };
 
     // الإكسيل: نفس القالب بالظبط، بنكتب بس عمود C (عدد الأجهزة) و D (مبلغ كل وحدة) و F (الإجمالي)
-    var xlsxLine = '• تم توليد الإكسيل: نتيجة $reportDate.xlsx';
+    var xlsxLine = '• تم توليد الإكسيل: $kOutPrefix $reportDate.xlsx';
     standardXlsxPath = null;
-    final tpl = await loadTemplateBytes();
-    if (tpl == null) {
+    final tpl = holdXlsx ? null : await loadTemplateBytes();
+    if (holdXlsx) {
+      xlsxLine = '• ⏸️ الإكسيل لسه ما اتعملش.';
+    } else if (tpl == null) {
       xlsxLine = '⚠️ قالب شيت النتيجة (template.xlsx) مش موجود في فولدر التطبيق (ولا مضاف للتطبيق)، فمتعملش إكسيل.';
     } else {
       try {
@@ -6571,7 +11529,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               unitTotals[r] ?? 0.0,
             ),
         ]);
-        final stdFile = File('$outputDir/نتيجة $reportDate.xlsx');
+        final stdFile = File('$outputDir/$kOutPrefix $reportDate.xlsx');
         stdFile.createSync(recursive: true);
         stdFile.writeAsBytesSync(outBytes);
         standardXlsxPath = stdFile.path;
@@ -6580,68 +11538,60 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       }
     }
 
-    final ignore = <int>{};
-    try {
-      for (final m in RegExp(r'\d+').allMatches(File('$baseDir/ignore.txt').readAsStringSync())) {
-        ignore.add(int.parse(m.group(0)!));
-      }
-    } catch (_) {}
-    final foundOrders =
-        mainItems.where((e) => e.amount > 0).map((e) => e.orderNum).whereType<int>().toSet();
+    final ignore = loadIgnoredMachines();
+    final foundOrders = mainItems
+        .where((e) => e.amount > 0)
+        .map((e) => e.orderNum)
+        .whereType<int>()
+        .toSet();
     missingTerminals = [
-      for (final i in expectedMachineNums())
-        if (!foundOrders.contains(i) && !ignore.contains(i)) i
+      for (var i = 1; i <= machineCount; i++)
+        if (numToTid[i] != null &&
+            !(terminals[numToTid[i]]?.spare ?? true) &&
+            !foundOrders.contains(i) &&
+            !ignore.contains(i))
+          i,
     ];
     writeReport(reportDate);
+    _saveClosing(force: true);
 
-    // أول مرة: اعرض الماكينات اللي اتسجلت بترتيب الصفحات علشان تتأكد منها
-    if (_learnedThisRun.isNotEmpty) {
-      final ms = terminals.entries.toList()..sort((a, b) => a.value.orderNum.compareTo(b.value.orderNum));
-      sourceNote += '\n• الماكينات المسجلة (بترتيب الملف): ' +
-          ms.map((e) => '${e.value.orderNum}) ${e.value.unitName} ${e.key}').join(' ، ') +
-          '\n  (تقدر تعدّلها من: ⋮ ← إدارة الماكينات)';
-    }
-    final unresolved = mainItems.where((e) => e.amount > 0 && e.orderNum == null).length;
-    if (unresolved > 0 && _learnedThisRun.isNotEmpty) {
-      sourceNote += '\n⚠️ $unresolved باتش مقدرتش أعرف ماكينته (رقم الترمنل مش واضح). حدّد ماكينتهم من المراجعة وهتتسجل.';
-    }
-    if (registryWarnings.isNotEmpty) {
-      sourceNote += '\n⚠️ تنبيهات الماكينات:\n• ${registryWarnings.join('\n• ')}';
-    }
+    final noMachine = pendingRv
+        .where((e) => !e.ignoredDoc && (e.row == null || e.orderNum == null))
+        .length;
+    final noAmount = pendingRv
+        .where((e) => !e.ignoredDoc && e.amount <= 0)
+        .length;
+    final holdLine = (holdXlsx || financialPdfHold)
+        ? '\n⏸️ لسه ${pendingRv.length} إيصال محتاج مراجعة'
+              '${noMachine > 0 ? ' ($noMachine من غير ماكينة محددة)' : ''}'
+              '${noAmount > 0 ? ' ($noAmount من غير مبلغ مقروء)' : ''}'
+              ' - الإكسيل والـ PDF هيتعملوا تلقائي أول ما تخلّصهم.'
+        : '';
 
-    setState(() => status = 'اكتمل العد: ${_countLine()}\n'
-        '$xlsxLine\n'
-        '• تم توليد ملف الـ PDF المجمع.' +
-        (extraPdfPaths.isEmpty
-            ? ''
-            : '\n• فيه إيصالات بتواريخ تانية (${otherByDate.keys.join(' ، ')}): اتعمل لها PDF منفصل لكل يوم، ومش داخلة في إجماليات يوم $reportDate.') +
-        (sourceNote.isEmpty ? '' : '\n$sourceNote'));
+    setState(
+      () => status =
+          'اكتمل العد: ${_countLine()}\n'
+              '$xlsxLine\n'
+              '${imageChoices.isNotEmpty
+                  ? '• ⏸️ الـ PDF مستني اختيار صورة ${imageChoices.length} باتش: الأصل أو سكنر يدوي. آخر ملف ناجح محفوظ ولم يتم تحديثه.'
+                  : holdPdf
+                  ? '• ⏸️ الـ PDF لسه ما اتعملش.'
+                  : '• ملف PDF جاهز بالاسم النهائي، من غير أرقام إصدارات.'}${[pdfOutFile.path, ...extraPdfPaths].any((p) => pdfCleanupWarnings[p]?.isNotEmpty ?? false) ? '\n• بعض النسخ القديمة تعذّر حذفها. اقفلها وأعد الفحص لتنظيفها.' : ''}$holdLine' +
+          (extraPdfPaths.isEmpty
+              ? ''
+              : '\n• فيه إيصالات بتواريخ تانية (${otherByDate.keys.join(' ، ')}): اتعمل لها PDF منفصل لكل يوم، ومش داخلة في إجماليات يوم $reportDate.') +
+          (sourceNote.isEmpty ? '' : '\n$sourceNote') +
+          regNote,
+    );
   }
 
-  // مبلغ السيستم الخاص بترمنل الباتش ده (أحدث صورة لنفس الترمنل وتاريخ الباتش)
-  SysTotal? _sysOf(ReceiptItem r) {
-    final tid0 = r.tid ?? r.origTid;
-    if (tid0 == null) return null;
-    final tid = tidAlias[tid0] ?? tid0;
-    final d = r.date ?? r.dateMain;
-    SysTotal? best;
-    for (final s in sysReads) {
-      if (s.tid == null || s.amount == null) continue;
-      if ((tidAlias[s.tid!] ?? s.tid!) != tid) continue;
-      if (d != null && s.date != null && s.date != d) continue;
-      if (best == null || s.printed.compareTo(best.printed) > 0) best = s;
-    }
-    return best;
-  }
-
-  // تقرير التقفيل: مبالغ السيستم + الماكينات الناقصة + كل الملاحظات + الإيصالات اللي محتاجة مراجعة
+  // تقرير التقفيل: الماكينات الناقصة + كل الملاحظات + الإيصالات اللي محتاجة مراجعة
   Future<void> openClosingReport() async {
     await Navigator.push(
       context,
       MaterialPageRoute(
         builder: (_) => ClosingReportPage(
           items: processedItems,
-          sysReads: sysReads,
           missing: missingTerminals,
           warnings: List<String>.from(warnings),
           subtitleOf: subtitleOf,
@@ -6652,16 +11602,193 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     if (mounted) setState(() {});
   }
 
-  String subtitleOf(ReceiptItem item) {
+  // شريط تنبيهات صغير (ناقص / ملاحظات): التفاصيل في زر التقرير
+  List<ReceiptItem> _visibleItems(bool reviewOnlyEff) {
+    var l = processedItems
+        .where((e) => !reviewOnlyEff || e.needsReview)
+        .toList();
+    final q = _q.trim().toLowerCase();
+    if (q.isNotEmpty) {
+      l = l
+          .where(
+            (e) => [
+              e.unitName ?? '',
+              '${e.orderNum ?? ''}',
+              e.tid ?? '',
+              e.amount.toStringAsFixed(2),
+              baseName(e.path),
+            ].any((t) => t.toLowerCase().contains(q)),
+          )
+          .toList();
+    }
+    switch (_sort) {
+      case 1:
+        _stableSort<ReceiptItem>(
+          l,
+          (a, b) => (a.orderNum ?? 999).compareTo(b.orderNum ?? 999),
+        );
+        break;
+      case 2:
+        _stableSort<ReceiptItem>(
+          l,
+          (a, b) => (b.needsReview ? 1 : 0).compareTo(a.needsReview ? 1 : 0),
+        );
+        break;
+      case 3:
+        _stableSort<ReceiptItem>(l, (a, b) => b.amount.compareTo(a.amount));
+        break;
+    }
+    return l;
+  }
+
+  // v101: الكارت اتوافق عليه (علامة ✓ الخضرا = مبقاش محتاج مراجعة)؟ null = الكارت مش موجود في النتايج دلوقتي
+  bool? _cardOkForBell(String key) {
+    if (key.startsWith('sys:')) return null;
+    for (final it in processedItems) {
+      if (it.key == key) return !it.needsReview;
+    }
+    return null;
+  }
+
+  bool _bellPending = false;
+  void _bellReconcileHome() {
+    if (busy || _bellPending) return; // أثناء الفحص النتايج لسه بتتبني
+    _bellPending = true;
+    // بعد ما الشاشة تخلص رسم (مينفعش نغيّر العداد في نص البناء)
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _bellPending = false;
+      if (!mounted || busy) return;
+      bellReconcile('home', _cardOkForBell);
+    });
+  }
+
+  Widget _alertStrip() {
+    final nm = missingTerminals.length, nw = warnings.length;
+    if (nm == 0 && nw == 0) return const SizedBox.shrink();
+    Widget chip(String label, MaterialColor c) => ActionChip(
+      label: w.Text(
+        label,
+        style: TextStyle(fontSize: 12, color: _tintFg(context, c)),
+      ),
+      backgroundColor: _tintBg(context, c, soft: true),
+      side: BorderSide(color: _tintBorder(context, c)),
+      visualDensity: const VisualDensity(horizontal: -3, vertical: -3),
+      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      onPressed: openClosingReport,
+    );
+    return Padding(
+      padding: const EdgeInsets.only(top: 6),
+      child: Wrap(
+        spacing: 6,
+        runSpacing: 4,
+        children: [
+          if (nm > 0)
+            InkWell(
+              onTap: openClosingReport,
+              borderRadius: BorderRadius.circular(12),
+              child: _flagChip(
+                context,
+                '⚠️ ${_l(context, 'ماكينات ناقصة', 'Missing machines')} ($nm): '
+                '${missingTerminals.map((n) {
+                  final t = numToTid[n] != null ? terminals[numToTid[n]] : null;
+                  return t != null ? '$n ${t.unitName}' : '$n';
+                }).join(' ، ')}',
+                Colors.amber,
+              ),
+            ),
+          if (nw > 0)
+            chip(_l(context, '📝 ملاحظات $nw', '📝 Notes $nw'), kReviewTone),
+        ],
+      ),
+    );
+  }
+
+  // السطر التحتاني للكارت من غير المبلغ (المبلغ بيتعرض كبير لوحده)
+  // التحذيرات كشارات صغيرة ملونة بدل سطور نص طويلة (التفاصيل الكاملة في شاشة التقرير)
+  Widget _warnChips(ReceiptItem item) {
+    final chips = <Widget>[];
+    void add(String t, MaterialColor c) => chips.add(_flagChip(context, t, c));
+    if (item.reprintSummary) add('🚨 REPRINT / SUMMARY', Colors.red);
+    if (item.missingBatchClosed && !item.reprintSummary && !item.ignoredDoc)
+      add('⚠️ BATCH CLOSED ناقص', kReviewTone);
+    if (item.ignoredDoc) add('📄 مستند متجاهل - راجعه', Colors.grey);
+    if (item.dupSuspect) {
+      add(
+        '⚠️ مشكوك مكرر${item.dupOf != null ? ' (ماكينة ${item.dupOf})' : ''}',
+        kReviewTone,
+      );
+    } else if (item.userExcluded) {
+      add('🚫 مستبعد (مكرر)', Colors.grey);
+    }
+    if (item.alt != null)
+      add('⚠️ قراءة تانية: ${item.alt!.toStringAsFixed(2)}', Colors.amber);
+    if (item.dateOdd)
+      add('📅 تاريخ ${item.date} (الأغلب ${item.dateMain})', Colors.amber);
+    if (!item.ignoredDoc &&
+        !item.userExcluded &&
+        !item.dupSuspect &&
+        item.weakId &&
+        item.row != null) {
+      add('❓ ماكينة تلقائية - اتأكد', Colors.blue);
+    }
+    if (item.unusual != null) add('📊 ${item.unusual}', Colors.blue);
+    if (chips.isEmpty) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(top: 6),
+      child: Wrap(spacing: 6, runSpacing: 4, children: chips),
+    );
+  }
+
+  // سطر المبلغ + سطر صغير (TID / المعاملات) + شارات للمشاكل بس.
+  Widget _receiptSubtitle(ReceiptItem item) {
+    final cs = Theme.of(context).colorScheme;
+    final small = TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant);
     final sfx = item.suffix != null ? ' (باتش ${item.suffix})' : '';
-    final bt = item.batches.length > 1
-        ? '\n= ${item.batches.map((b) => b.toStringAsFixed(2)).join(' + ')}'
+    final parts = <String>['TID: ${item.tid ?? 'غير محدد'}$sfx'];
+    if (item.txn != null)
+      parts.add('${_l(context, 'المعاملات', 'Txns')}: ${item.txn}');
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (!item.ignoredDoc && item.amount > 0)
+          w.Text(
+            '${item.amount.toStringAsFixed(2)} ج.م',
+            style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
+          ),
+        w.Text(
+          parts.join(' | '),
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: small,
+        ),
+        if (item.batches.length > 1)
+          w.Text(
+            '= ${item.batches.map((b) => b.toStringAsFixed(2)).join(' + ')}',
+            style: small,
+          ),
+        if (item.multiNote != null)
+          w.Text('🧾 ${item.multiNote}', style: small),
+        _warnChips(item),
+      ],
+    );
+  }
+
+  String subtitleOf(ReceiptItem item, {bool flags = true}) {
+    final sfx = item.suffix != null ? ' (باتش ${item.suffix})' : '';
+    final bt =
+        (item.batches.length > 1
+            ? '\n= ${item.batches.map((b) => b.toStringAsFixed(2)).join(' + ')}'
+            : '') +
+        (item.multiNote != null ? '\n🧾 ${item.multiNote}' : '');
+    final alt = item.alt != null
+        ? '\n⚠️ قراءة تانية: ${item.alt!.toStringAsFixed(2)}'
         : '';
-    final alt = item.alt != null ? '\n⚠️ قراءة تانية: ${item.alt!.toStringAsFixed(2)}' : '';
     final txnStr = item.txn != null ? ' | المعاملات: ${item.txn}' : '';
     final extra = StringBuffer();
     if (item.reprintSummary) {
-      extra.write('\n🚨 تحذير شديد: الإيصال ده REPRINT أو SUMMARY (ممكن يكون مكرر)!');
+      extra.write(
+        '\n🚨 تحذير شديد: الإيصال ده REPRINT أو SUMMARY (ممكن يكون مكرر)!',
+      );
     } else if (item.missingBatchClosed && !item.ignoredDoc) {
       extra.write('\n⚠️ مش مكتوب فيه BATCH CLOSED SUCCESSFULLY - اتأكد منه');
     }
@@ -6671,40 +11798,20 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     if (item.dateOdd) {
       extra.write('\n📅 تاريخه ${item.date} والأغلب ${item.dateMain}');
     }
-    if (!item.ignoredDoc && !item.userExcluded && !item.dupSuspect && item.weakId && item.row != null) {
+    if (!item.ignoredDoc &&
+        !item.userExcluded &&
+        !item.dupSuspect &&
+        item.weakId &&
+        item.row != null) {
       extra.write('\n❓ الماكينة/الوحدة اتحددت تلقائياً - اتأكد');
-    }
-    var sysStr = '';
-    final sys = (item.ignoredDoc || item.userExcluded) ? null : _sysOf(item);
-    if (sys != null) {
-      var tot = 0.0;
-      var n = 0;
-      for (final x in processedItems) {
-        if (x.counts && x.amount > 0 && x.orderNum != null && x.orderNum == item.orderNum) {
-          tot += x.amount;
-          n++;
-        }
-      }
-      final diff = round2(tot - sys.amount!);
-      final multi = n > 1 ? ' (مجموع $n باتشات)' : '';
-      final res = diff == 0 ? '✅ مطابق$multi' : '⚠️ فرق ${diff > 0 ? '+' : ''}${diff.toStringAsFixed(2)}$multi';
-      sysStr = '\n🖥️ السيستم: ${_fmtMoney(sys.amount!)} ج.م | $res';
     }
     final unu = item.unusual != null ? '\n📊 ${item.unusual}' : '';
     final dup = item.dupSuspect
         ? '\n⚠️ مشكوك إنه مكرر (نفس مبلغ ماكينة ${item.dupOf ?? ''}) - مش محسوب لحد ما تراجعه'
         : item.userExcluded
-            ? '\n🚫 مستبعد (مكرر)'
-            : '';
-    return 'TID: ${item.tid ?? 'غير محدد'}$sfx | المبلغ: ${item.amount.toStringAsFixed(2)} ج.م$txnStr$bt$sysStr$alt$dup$unu$extra';
-  }
-
-  String warningsText() {
-    final sb = StringBuffer('ملاحظات للمراجعة (${warnings.length}):');
-    for (final w in warnings) {
-      sb.write('\n• $w');
-    }
-    return sb.toString();
+        ? '\n🚫 مستبعد (مكرر)'
+        : '';
+    return 'TID: ${item.tid ?? 'غير محدد'}$sfx | المبلغ: ${item.amount.toStringAsFixed(2)} ج.م$txnStr$bt${flags ? '$alt$dup$unu$extra' : ''}';
   }
 
   void writeReport(String date) {
@@ -6722,21 +11829,25 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         if (r.amount <= 0) flags.add('المبلغ غير مقروء');
         if (r.row == null) flags.add('الوحدة غير معروفة');
         if (!r.ok && r.amount > 0) flags.add('المبلغ يحتاج مراجعة');
-        if (r.how == 'auto-number' || r.how == 'conflict' || r.how == 'extra-batch') {
+        if (r.how == 'auto-number' ||
+            r.how == 'conflict' ||
+            r.how == 'extra-batch') {
           flags.add('رقم الماكينة: ${r.how}');
         }
         if (r.batches.length > 1) flags.add('${r.batches.length} باتشات');
-        if (r.alt != null) flags.add('قراءة تانية: ${r.alt!.toStringAsFixed(2)}');
+        if (r.multiNote != null) flags.add(r.multiNote!);
+        if (r.alt != null)
+          flags.add('قراءة تانية: ${r.alt!.toStringAsFixed(2)}');
         if (r.reprintSummary) flags.add('تحذير: REPRINT أو SUMMARY');
         if (r.missingBatchClosed) flags.add('غير مكتوب BATCH CLOSED');
         if (r.amount > 0 && r.row != null && r.counts) total += r.amount;
         final mark = flags.isEmpty ? '✓' : '⚠️';
         final extra = flags.isEmpty ? '' : '   [${flags.join(' | ')}]';
         final txnStr = r.txn != null ? ' | معاملات: ${r.txn}' : '';
-        final sy = (r.ignoredDoc || r.userExcluded) ? null : _sysOf(r);
-        final sysTxt = sy != null ? ' | السيستم: ${_fmtMoney(sy.amount!)}' : '';
-        sb.writeln('$mark ${baseName(r.path)}  ${r.unitName ?? '??'}  '
-            '${r.amount.toStringAsFixed(2)}$txnStr$sysTxt$extra');
+        sb.writeln(
+          '$mark ${baseName(r.path)}  ${r.unitName ?? '??'}  '
+          '${r.amount.toStringAsFixed(2)}$txnStr$extra',
+        );
       }
       sb.writeln(line);
       sb.writeln('الإجمالي العام: ${total.toStringAsFixed(2)} ج.م');
@@ -6754,9 +11865,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   // lite = الفحص الخفيف: نفس خطوات فحص التقفيل بالظبط (قراءة + تكرار + ترقيم + تسمية + مراجعة)
   // لكن من غير بناء الإكسيل والـ PDF، ومن غير طلب أذونات ولا إبقاء الشاشة شغالة
-  Future<void> runFullPipeline({List<String>? manualPaths, bool auto = false, bool lite = false}) async {
+  Future<void> runFullPipeline({
+    List<String>? manualPaths,
+    bool auto = false,
+    bool lite = false,
+  }) async {
     _fullRunning = true;
-    if (manualPaths == null) _doneSig = _scanSig();
     if (!lite) await waitQuickIdle(); // لو الفحص الخفيف شغال نستناه يخلص
     if (!lite && !auto && !chainRunning) {
       try {
@@ -6766,22 +11880,88 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
     if (!lite) {
       try {
-        await _chan.invokeMethod('startKeepAlive',
-            {'title': 'A2R POS', 'text': 'جاري فحص الإيصالات...'});
+        await _chan.invokeMethod('startKeepAlive', {
+          'title': kAppName,
+          'text': 'جاري فحص الإيصالات...',
+        });
       } catch (_) {}
       try {
         await _chan.invokeMethod('keepScreenOn', {'on': true});
       } catch (_) {}
     }
     final sw = Stopwatch()..start();
+    final logKind = auto ? 'auto' : (chainRunning ? 'chain' : 'manual');
+    Object? runErr;
+    if (!lite) {
+      logScan(
+        tab: 'home',
+        title: '▶ بدأ فحص التقفيل',
+        text: manualPaths != null
+            ? 'صور محددة يدوياً (${manualPaths.length})'
+            : (chainRunning ? 'ضمن الفحص الشامل' : ''),
+        kind: logKind,
+      );
+    }
     try {
       await _runPipelineInner(manualPaths: manualPaths, lite: lite);
+    } catch (e) {
+      runErr = e;
+      rethrow;
     } finally {
       _fullRunning = false;
       sw.stop();
-      if (mounted && sw.elapsed.inSeconds >= 1 && _isFinalScanStatus(status)) {
-        setState(() => status = '$status\n⏱ الوقت المستغرق: ${fmtElapsed(sw.elapsed)}');
+      if (!lite) {
+        try {
+          final rvL = processedItems.where((e) => e.needsReview).toList();
+          final wl = <String>[
+            for (final x in warnings.take(10)) '• $x',
+            if (warnings.length > 10)
+              '• ... و${warnings.length - 10} ملاحظة تانية',
+          ];
+          if (runErr != null) {
+            logScan(
+              tab: 'home',
+              title: '⚠️ فحص التقفيل وقف بخطأ',
+              text: runErr.toString().split('\n').first,
+              bad: true,
+              kind: logKind,
+            );
+          } else if (status.startsWith('اتوقف')) {
+            logScan(
+              tab: 'home',
+              title: '⏹ اتوقف فحص التقفيل',
+              text: '⏱ ${fmtElapsed(sw.elapsed)}',
+              kind: logKind,
+            );
+          } else {
+            final bad = rvL.isNotEmpty || missingTerminals.isNotEmpty;
+            logScan(
+              tab: 'home',
+              title: '${bad ? '⚠️' : '✅'} انتهى فحص التقفيل',
+              text: [
+                '${processedItems.length} إيصال/صورة${rvL.isNotEmpty ? ' • ${rvL.length} للمراجعة' : ''}'
+                    '${missingTerminals.isNotEmpty ? ' • ناقص ${missingTerminals.length} ماكينة' : ''}'
+                    ' • ⏱ ${fmtElapsed(sw.elapsed)}',
+                ...wl,
+              ].join('\n'),
+              bad: bad,
+              kind: logKind,
+            );
+            for (final it in processedItems) {
+              final ln = _liteLine(it);
+              if (ln == null) continue;
+              logScan(
+                tab: 'home',
+                title: ln,
+                bad: ln.startsWith('⚠️'),
+                kind: logKind,
+                openKey: it.key,
+              );
+            }
+          }
+        } catch (_) {}
       }
+
       if (autoScan) {
         await _watchService(true); // نفضل شغالين نراقب الإيصالات الجديدة
       } else if (!chainRunning) {
@@ -6792,19 +11972,33 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           await _chan.invokeMethod('keepScreenOn', {'on': false});
         } catch (_) {}
       }
-      if (!lite && _life != AppLifecycleState.resumed && !chainRunning) {
-        final rv = processedItems.where((e) => e.needsReview).length;
-        final txt = 'تم فحص ${processedItems.length} إيصال'
+      if (mounted && _isFinalScanStatus(status)) {
+        setState(
+          () => status = '$status\n⏱ الوقت المستغرق: ${fmtElapsed(sw.elapsed)}',
+        );
+      }
+      if (!lite && !chainRunning) {
+        final rv =
+            processedItems.where((e) => e.needsReview).length;
+        final txt =
+            'تم فحص ${processedItems.length} إيصال'
             '${missingTerminals.isNotEmpty ? ' - ناقص ${missingTerminals.length} ماكينة' : ''}'
             '${rv > 0 ? ' - $rv للمراجعة' : ''}'
             ' - ⏱ ${fmtElapsed(sw.elapsed)}';
         try {
-          await _chan.invokeMethod('notify', {'title': tr('A2R POS - انتهى الفحص'), 'text': tr(txt)});
+          await _chan.invokeMethod('notify', {
+            'title': tr('A2R POS - انتهى الفحص'),
+            'text': tr(txt),
+          });
         } catch (_) {}
       }
     }
   }
-  Future<void> _runPipelineInner({List<String>? manualPaths, bool lite = false}) async {
+
+  Future<void> _runPipelineInner({
+    List<String>? manualPaths,
+    bool lite = false,
+  }) async {
     final granted = lite
         ? await Permission.manageExternalStorage.isGranted
         : (await Permission.manageExternalStorage.request()).isGranted;
@@ -6815,9 +12009,16 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     await prepareDefaultFiles();
     _learnedThisRun.clear();
     registryWarnings.clear();
-    regroupNewMachines(); // ماكينات اتعلّمت من إيصالات الدفع في المرة اللي فاتت
-    await loadScanCache();
+    regroupNewMachines();
 
+    await loadScanCache();
+    final previousReceipts = manualPaths == null
+        ? <ReceiptItem>[]
+        : List<ReceiptItem>.from(processedItems);
+    final oldFixes = loadFixes();
+    for (final it in processedItems) {
+      if (it.how == 'manual' || oldFixes.containsKey(it.key)) saveFix(it);
+    }
     setState(() {
       busy = true;
       stopReq = false;
@@ -6826,11 +12027,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       missingTerminals.clear();
       warnings.clear();
       excludedPay.clear();
-      sysReads.clear();
       status = 'جاري البحث عن مجلدات الصور...';
     });
 
-    final dirs = customDir != null ? [Directory(customDir!)] : findWhatsAppImageDirs();
+    final dirs = customDir != null
+        ? [Directory(customDir!)]
+        : findWhatsAppImageDirs();
     if (manualPaths != null) dirs.clear();
 
     final now = DateTime.now();
@@ -6848,7 +12050,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               lower.endsWith('.webp'))) {
             continue;
           }
-          if (baseName(e.path).startsWith('.') || baseName(e.path).startsWith('dup_')) continue;
+          if (baseName(e.path).startsWith('.') ||
+              baseName(e.path).startsWith('dup_'))
+            continue;
           if (fileDate(e).isBefore(cutoff)) continue;
           todo.add(e);
         }
@@ -6867,13 +12071,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       try {
         for (final e in Directory(customDir!).listSync().whereType<File>()) {
           final n = baseName(e.path);
-          if (!n.startsWith('.') && n.toLowerCase().endsWith('.pdf')) cpdfs.add(e);
+          if (!n.startsWith('.') && n.toLowerCase().endsWith('.pdf'))
+            cpdfs.add(e);
         }
       } catch (_) {}
       cpdfs.sort((a, b) => baseName(a.path).compareTo(baseName(b.path)));
       var pdfPages = 0;
       final used = <String>[];
       for (final pf in cpdfs) {
+        if (stopReq) break;
         setState(() => status = 'بقرأ صفحات ملف PDF: ${baseName(pf.path)}...');
         final pages = await extractPdfPages(pf);
         if (pages.isEmpty) continue;
@@ -6882,19 +12088,26 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         used.add(baseName(pf.path));
       }
       if (used.isNotEmpty) {
-        sourceNote = '• المصدر: ملف PDF ${used.take(3).join(' ، ')}${used.length > 3 ? ' ...' : ''} ($pdfPages صفحة)';
+        sourceNote =
+            '• المصدر: ملف PDF ${used.take(3).join(' ، ')}${used.length > 3 ? ' ...' : ''} ($pdfPages صفحة)';
       }
     }
 
-    // مفيش صور؟ دوّر على PDF تقفيل بتاريخ النهارده
+    // مفيش صور؟ دوّر على PDF اسمه "نتيجة + تاريخ النهارده"
     if (todo.isEmpty) {
-      setState(() => status = 'مفيش صور. بدوّر على ملف PDF تقفيل بتاريخ ${todayToken()}...');
+      setState(
+        () => status =
+            'مفيش صور. بدوّر على ملف PDF اسمه "$kOutPrefix ${todayToken()}"...',
+      );
       final searchDirs = <String>[];
       if (customDir != null) searchDirs.add(customDir!);
       for (final d in findWhatsAppImageDirs()) {
         final p = d.path;
         if (p.endsWith('WhatsApp Images')) {
-          searchDirs.add(p.substring(0, p.length - 'WhatsApp Images'.length) + 'WhatsApp Documents');
+          searchDirs.add(
+            p.substring(0, p.length - 'WhatsApp Images'.length) +
+                'WhatsApp Documents',
+          );
         }
       }
       searchDirs.addAll([baseDir, '$root/Download', '$root/Documents']);
@@ -6903,7 +12116,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         final pages = await extractPdfPages(pdfs.first);
         if (pages.isNotEmpty) {
           todo.addAll(pages);
-          sourceNote = '• المصدر: ملف PDF ${baseName(pdfs.first.path)} (${pages.length} صفحة)';
+          sourceNote =
+              '• المصدر: ملف PDF ${baseName(pdfs.first.path)} (${pages.length} صفحة)';
         }
       }
     }
@@ -6914,321 +12128,456 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         status = customDir != null
             ? 'مفيش صور (في الفترة المحددة) ولا ملفات PDF في المجلد المختار.'
             : (dirs.isEmpty
-                    ? 'تعذر العثور على مجلد صور الواتساب تلقائياً.'
-                    : 'لا توجد صور في مجلد الواتساب بالفترة المحددة.') +
-                '\nولا يوجد ملف PDF تقفيل بتاريخ ${todayToken()}.';
+                      ? 'تعذر العثور على مجلد صور الواتساب تلقائياً.'
+                      : 'لا توجد صور في مجلد الواتساب بالفترة المحددة.') +
+                  '\nولا يوجد ملف PDF باسم "$kOutPrefix ${todayToken()}".';
       });
       return;
     }
 
     // الفحص التلقائي الخفيف: الملفات دي هتتفحص هنا، فنعتبرها اتفحصت علشان ما يجيش عنها إشعار تاني
     try {
-      quickMarkSeen(todo.where((f) => dirs.any((d) => f.parent.path == d.path)).map(quickKeyOf));
+      quickMarkSeen(
+        todo
+            .where((f) => dirs.any((d) => f.parent.path == d.path))
+            .map(quickKeyOf),
+      );
     } catch (_) {}
 
-    final recognizer = TextRecognizer(script: TextRecognitionScript.latin);
+    // v101: لو «3 قرّايين» متفعّلة في الإعدادات، فحص التقفيل كمان بيقرا 3 صور مع بعض بدل 2
+    // (نفس القراءة بالظبط لكل صورة، الفرق في عدد الصور اللي بتتقرا في نفس الوقت بس)
+    final recognizers = List<TextRecognizer>.generate(
+      _parWorkers,
+      (_) => TextRecognizer(script: TextRecognitionScript.latin),
+    );
     Directory(rawImagesDir).createSync(recursive: true);
     Directory(outputDir).createSync(recursive: true);
     try {
-      File('$outputDir/ocr_debug.txt').writeAsStringSync('');
+      File('$outputDir/ocr_debug.txt').writeAsStringSync(
+        '# فحص التقفيل ${DateTime.now().toString().substring(0, 19)}\n'
+        '# الصور اللي اتقرت قبل كده بتتاخد من الكاش ومش بتتقري تاني، فبيتكتبلها سطر (من الكاش) بس.\n'
+        '# عدّ إيصالات الدفع بيتكتب في id_debug.txt مش هنا.\n\n',
+      );
     } catch (_) {}
     final fixes = loadFixes();
     final rawReceipts = <ReceiptItem>[];
     final ignoredItems = <ReceiptItem>[];
     // تصحيح يدوي محفوظ من مرة سابقة (بيتطبق على القراءة الجديدة وعلى المحفوظة)
-    void applyFix(ReceiptItem item, String key) {
-      final fx = fixes[key];
-      if (fx is Map) {
-        final v = fx['val'];
-        if (v is num && v > 0) {
-          item.amount = round2(v.toDouble());
-          item.batches = [item.amount];
+
+    // تسريع: نسخ/تصحيح صور الإيصالات المحفوظة في الكاش بيتجهز بالتوازي (3 مع بعض) قبل ما اللفة توصل لها
+    final preFix = <String, Future<bool>>{};
+    {
+      var running = 0;
+      final waiters = <Completer<void>>[];
+      Future<bool> limited(Future<bool> Function() job) async {
+        while (running >= 3) {
+          final c = Completer<void>();
+          waiters.add(c);
+          await c.future;
         }
-        final ft = fx['tid'];
-        if (ft is String && terminals.containsKey(ft)) {
-          final t = tidAlias[ft] ?? ft;
-          final info = terminals[t]!;
-          item.tid = t;
-          item.orderNum = info.orderNum;
-          item.row = info.excelRow;
-          item.unitName = info.unitName;
+        running++;
+        try {
+          return await job();
+        } catch (_) {
+          return false;
+        } finally {
+          running--;
+          if (waiters.isNotEmpty) waiters.removeAt(0).complete();
         }
-        item.ok = true;
-        item.alt = null;
-        item.how = 'manual';
-        final dd = fx['dup'];
-        if (dd is String) item.dupDecision = dd;
-        final ig = fx['ign'];
-        if (ig is String) item.ign = ig;
-        final fd = fx['date'];
-        if (fd is String) {
-          item.date = fd;
-          item.dateFix = fd;
-        }
-        if (fx['rep'] == true || fx['rep'] == false) item.reprintSummary = fx['rep'];
-        if (fx['nobc'] == true || fx['nobc'] == false) item.missingBatchClosed = fx['nobc'];
+      }
+
+      final usedDst = <String>{};
+      for (final f in todo) {
+        try {
+          final ck = '${baseName(f.path)}:${f.lengthSync()}';
+          final c = _scanCache[ck];
+          if (c is! Map ||
+              c['v'] != _kScanVer ||
+              c['k'] != 'receipt' ||
+              c['rot'] is! int)
+            continue;
+          final ct = c['tid'];
+          if (ct is String && !terminals.containsKey(ct)) continue;
+          if (_cacheNeedsV101(c)) continue;
+          final inRaw = f.path.startsWith('$rawImagesDir/');
+          // v96: الصورة دي هتتقرا تاني (ممكن تطلع مش مستند) فمتتنسخش من دلوقتي
+          if (ct == null &&
+              ((c['amt'] as num?) ?? 0) <= 0 &&
+              c['g96'] != true &&
+              !inRaw) {
+            continue;
+          }
+          final dst = inRaw ? f.path : '$rawImagesDir/wa_${baseName(f.path)}';
+          final noExt = dst.contains('.')
+              ? dst.substring(0, dst.lastIndexOf('.'))
+              : dst;
+          final jd = '$noExt.jpg';
+          if (!usedDst.add(jd))
+            continue; // نفس الاسم من مصدرين: يتعمل بالترتيب زي الأول
+          final rot = c['rot'] as int;
+          final src = f.path;
+          preFix[src] = limited(() => fixImageAsync(src, jd, rot));
+        } catch (_) {}
       }
     }
 
-    // ═════════ المرحلة 1: قراءة الصور ═════════
-    for (var i = 0; i < todo.length; i++) {
-      if (stopReq) break;
-      final f = todo[i];
-      try {
-        Directory(tmpDir).createSync(recursive: true);
-        var workPath = f.path;
-        int? rotDeg;
-        // نتيجة محفوظة لنفس الصورة؟ ما نقراهاش تاني
-        final ckey = '${baseName(f.path)}:${f.lengthSync()}';
-        final fxPre = fixes[ckey];
-        final ignPre = (fxPre is Map && fxPre['ign'] is String) ? fxPre['ign'] as String : null;
-        final ce = _scanCache[ckey];
-        if (ce is Map && ce['v'] == _kScanVer) {
-          final kind = ce['k'];
-          var hit = true;
-          if (ignPre == 'keep' && kind != 'receipt') hit = false;
-          if (kind == 'none' && autoRotate && ce['ar'] != true) hit = false;
-          if (hit && kind == 'receipt') {
-            final ct = ce['tid'];
-            if (ct is String && !terminals.containsKey(ct)) hit = false;
-          }
-          if (hit) {
-            if (kind == 'console') {
-              sysReads.add(SysTotal.fromJson(ce));
-            } else if (kind == 'pay') {
-              excludedPay.add(baseName(f.path));
-              if (ignPre != 'drop') {
-                final igItem = ReceiptItem(path: f.path, key: ckey, how: 'none', ignoredDoc: true);
-                ignoredItems.add(igItem);
-                processedItems.add(igItem);
+    // ═════════ المرحلة 1: قراءة الصور (متوازي: صورتين مع بعض) ═════════
+    Directory(tmpDir).createSync(recursive: true);
+    final receiptAt = List<ReceiptItem?>.filled(todo.length, null);
+    final ignoredAt = List<ReceiptItem?>.filled(todo.length, null);
+    var nextIdx = 0;
+    var doneCount = 0;
+
+    Future<void> runWorker(int wid) async {
+      final recognizer = recognizers[wid];
+      while (true) {
+        if (stopReq || !mounted) break;
+        final i = nextIdx++;
+        if (i >= todo.length) break;
+        final f = todo[i];
+        var tag = '';
+        try {
+          var workPath = f.path;
+          int? rotDeg;
+          final ckey = '${baseName(f.path)}:${f.lengthSync()}';
+          final fxPre = fixes[ckey];
+          final ignPre = (fxPre is Map && fxPre['ign'] is String)
+              ? fxPre['ign'] as String
+              : null;
+          final ce = _scanCache[ckey];
+          if (ce is Map && ce['v'] == _kScanVer) {
+            final kind = ce['k'];
+            var hit = true;
+            if (ignPre == 'keep' && kind != 'receipt') hit = false;
+            if (kind == 'none' && autoRotate && ce['ar'] != true) hit = false;
+            if (kind == 'pay' && ce['auto'] == null) hit = false;
+            if (hit && kind == 'receipt') {
+              final ct = ce['tid'];
+              if (ct is String && !terminals.containsKey(ct)) hit = false;
+              if (_cacheNeedsV101(ce)) hit = false;
+              // v96: صورة واتساب اتسجلت قبل كده كإيصال ومفيهاش ترمنل ولا مبلغ: تتقرا تاني علشان تتشال لو مش مستند
+              if (ct == null &&
+                  ((ce['amt'] as num?) ?? 0) <= 0 &&
+                  ignPre != 'keep' &&
+                  manualPaths == null &&
+                  ce['g96'] != true &&
+                  !f.path.startsWith('$rawImagesDir/')) {
+                hit = false;
               }
-            } else if (kind == 'receipt') {
-              final rot = ce['rot'];
-              final inRawC = f.path.startsWith('$rawImagesDir/');
-              final dstC = inRawC ? f.path : '$rawImagesDir/wa_${baseName(f.path)}';
-              File lf;
-              if (rot is int) {
-                final noExtC = dstC.contains('.') ? dstC.substring(0, dstC.lastIndexOf('.')) : dstC;
-                final jdC = '$noExtC.jpg';
-                await fixImageAsync(f.path, jdC, rot);
-                if (jdC != dstC && inRawC) {
-                  try {
-                    File(dstC).deleteSync();
-                  } catch (_) {}
-                }
-                lf = File(jdC);
-              } else if (inRawC || File(dstC).existsSync()) {
-                lf = File(dstC);
-              } else {
-                await fixImageAsync(f.path, dstC, 0);
-                lf = File(dstC);
-              }
-              final cItem = _receiptFromCache(Map<String, dynamic>.from(ce), ckey, lf.path);
-              applyFix(cItem, ckey);
-              rawReceipts.add(cItem);
-              processedItems.add(cItem);
             }
-            if (!mounted) return;
-            if (i % 10 == 0 || i == todo.length - 1) {
+            // النسخة العامة مفيهاش صور سيستم: أي كاش قديم من النوع ده بيتقري من جديد
+            if (hit && kind == 'console') hit = false;
+            if (hit) {
+              try {
+                File('$outputDir/ocr_debug.txt').writeAsStringSync(
+                  kind == 'none'
+                      ? 'SKIP(مش مستند) ${baseName(f.path)} (من الكاش)\n'
+                      : '##### ${baseName(f.path)} (من الكاش: $kind${kind == 'receipt' ? ' tid=${ce['tid']}' : ''})\n',
+                  mode: FileMode.append,
+                );
+              } catch (_) {}
+              if (kind == 'pay') {
+                excludedPay.add(baseName(f.path));
+                if (ignPre != 'drop' && ce['auto'] != true) {
+                  final igItem = ReceiptItem(
+                    path: f.path,
+                    key: ckey,
+                    how: 'none',
+                    ignoredDoc: true,
+                  );
+                  ignoredAt[i] = igItem;
+                  processedItems.add(igItem);
+                }
+              } else if (kind == 'receipt') {
+                final rot = ce['rot'];
+                final inRawC = f.path.startsWith('$rawImagesDir/');
+                final dstC = inRawC
+                    ? f.path
+                    : '$rawImagesDir/wa_${baseName(f.path)}';
+                File lf;
+                if (rot is int) {
+                  final noExtC = dstC.contains('.')
+                      ? dstC.substring(0, dstC.lastIndexOf('.'))
+                      : dstC;
+                  final jdC = '$noExtC.jpg';
+                  await (preFix[f.path] ?? fixImageAsync(f.path, jdC, rot));
+                  if (jdC != dstC && inRawC) {
+                    try {
+                      File(dstC).deleteSync();
+                    } catch (_) {}
+                  }
+                  lf = File(jdC);
+                } else if (inRawC || File(dstC).existsSync()) {
+                  lf = File(dstC);
+                } else {
+                  await fixImageAsync(f.path, dstC, 0);
+                  lf = File(dstC);
+                }
+                final cItem = _receiptFromCache(
+                  Map<String, dynamic>.from(ce),
+                  ckey,
+                  lf.path,
+                );
+                applyReceiptFix(cItem, fixes, ckey);
+                receiptAt[i] = cItem;
+                processedItems.add(cItem);
+              }
+              doneCount++;
+              if (mounted &&
+                  (doneCount % 10 == 0 || doneCount == todo.length)) {
+                setState(() {
+                  progress = (doneCount / todo.length) * 0.5;
+                  status = 'فحص OCR: $doneCount من ${todo.length} (محفوظ)';
+                });
+              }
+              continue;
+            }
+          }
+          final swF = Stopwatch()..start(); // v101: وقت كل صورة في ocr_debug.txt (للتشخيص بس)
+          var res = await recognizer.processImage(
+            InputImage.fromFilePath(workPath),
+          );
+          final msOcr1 = swF.elapsedMilliseconds;
+          if (stopReq) break;
+          final fkey = '${baseName(f.path)}:${f.lengthSync()}';
+          final fxm = fixes[fkey];
+          final ign = (fxm is Map && fxm['ign'] is String)
+              ? fxm['ign'] as String
+              : null;
+          if (ign != 'keep' && _isIdSlip(res)) {
+            _cachePut(fkey, {'k': 'slip'});
+            doneCount++;
+            if (mounted) {
               setState(() {
-                progress = ((i + 1) / todo.length) * 0.5;
-                status = 'فحص OCR: ${i + 1} من ${todo.length} (محفوظ)';
+                progress = (doneCount / todo.length) * 0.5;
+                status = 'فحص OCR: $doneCount من ${todo.length}';
               });
             }
             continue;
           }
-        }
-        var res = await recognizer.processImage(InputImage.fromFilePath(workPath));
-        final fkey = '${baseName(f.path)}:${f.lengthSync()}';
-        final fxm = fixes[fkey];
-        final ign = (fxm is Map && fxm['ign'] is String) ? fxm['ign'] as String : null;
-        // صورة السيستم (A2R Operations Console): مش باتش، بناخد منها الترمنل والإجمالي بس
-        if (ign != 'keep') {
-          final sp = parseSysConsole(res.text, baseName(f.path), rt: res);
-          if (sp != null) {
-            sysReads.add(sp);
-            _cachePut(fkey, {'k': 'console', ...sp.toJson()});
-            if (!mounted) return;
-            setState(() {
-              progress = ((i + 1) / todo.length) * 0.5;
-              status = 'فحص OCR: ${i + 1} من ${todo.length} (صورة سيستم)';
-            });
-            continue;
-          }
-        }
-        if (ign != 'keep' && _isIdSlip(res)) {
-          _cachePut(fkey, {'k': 'slip'});
-          if (!mounted) return;
-          setState(() {
-            progress = ((i + 1) / todo.length) * 0.5;
-            status = 'فحص OCR: ${i + 1} من ${todo.length}';
-          });
-          continue; // ورقة تعريف: مش باتش
-        }
-        var isReceipt = receiptScore(res.text) >= 2 || findTerminalIn([res.text]) != null;
-        if (ign == 'keep') isReceipt = true; // قررت قبل كده إنها باتش
-        // إيصال دفع أو مستند مش باتش/ملخص/ري برنت: بيدخل المراجعة (مش بيتتجاهل نهائي)
-        var skipPay = false;
-        if (isReceipt && ign != 'keep' && classifyReceipt(res.text) == 'payment') {
-          isReceipt = false;
-          skipPay = true;
-        }
-
-        // صورة مقلوبة؟ جرّب EXIF ثم 90 / 270 / 180
-        if (!isReceipt && !skipPay && autoRotate) {
-          for (final deg in const [0, 90, 270, 180]) {
-            final tp = '$tmpDir/rot_$deg.jpg';
-            try {
-              final wrote = await fixImageAsync(f.path, tp, deg);
-              if (!wrote) continue;
-              final r2 = await recognizer.processImage(InputImage.fromFilePath(tp));
-              if ((receiptScore(r2.text) >= 2 || findTerminalIn([r2.text]) != null) &&
-                  classifyReceipt(r2.text) != 'payment') {
-                res = r2;
-                workPath = tp;
-                rotDeg = deg;
-                isReceipt = true;
-                break;
-              }
-            } catch (_) {}
-          }
-        }
-
-        if (isReceipt) {
-          final key = '${baseName(f.path)}:${f.lengthSync()}';
-          final a = analyzeLines(toLines(res));
-
-          // قراءة تانية بتنسيق مختلف (صورة محسّنة) علشان نكشف الأخطاء
-          double? alt;
-          bool hasBatchClosed = RegExp(r'BATCH\s*CLOS', caseSensitive: false).hasMatch(res.text.toUpperCase());
-          bool hasReprint = RegExp(r'REPRINT|SUMMARY|DUPLICATE', caseSensitive: false).hasMatch(res.text.toUpperCase());
-
-          // القراءة التانية بس للإيصالات اللي القراءة الأولى فيها مش مؤكدة (علشان السرعة)
-          final needSecond = !a.ok || a.tid == null || a.row == null || a.val <= 0 || !hasBatchClosed || hasReprint;
-          if (needSecond) {
-            try {
-            final ep = '$tmpDir/enh.jpg';
-            await enhanceImageAsync(workPath, ep);
-            final res2 = await recognizer.processImage(InputImage.fromFilePath(ep));
-            final a2 = analyzeLines(toLines(res2));
-            if (RegExp(r'BATCH\s*CLOS', caseSensitive: false).hasMatch(res2.text.toUpperCase())) hasBatchClosed = true;
-            if (RegExp(r'REPRINT|SUMMARY|DUPLICATE', caseSensitive: false).hasMatch(res2.text.toUpperCase())) hasReprint = true;
-            try {
-              File('$outputDir/ocr_debug.txt').writeAsStringSync(
-                  '##### ${baseName(f.path)} (2nd read) total=${a2.val} ok=${a2.ok}\n',
-                  mode: FileMode.append);
-            } catch (_) {}
-            alt = mergeSecondRead(a, a2);
-            } catch (_) {}
+          var isReceipt =
+              receiptScore(res.text) >= 2 || findTerminalIn([res.text]) != null;
+          if (ign == 'keep') isReceipt = true;
+          var skipPay = false;
+          var autoPay = false;
+          if (isReceipt &&
+              ign != 'keep' &&
+              classifyReceipt(res.text) == 'payment') {
+            isReceipt = false;
+            skipPay = true;
+            autoPay = isPaymentPhoto(res.text);
           }
 
-          if (a.tid == null) {
-            final fnNum = int.tryParse(baseName(f.path).split('.').first);
-            final ft = fnNum != null ? numToTid[fnNum] : null;
-            if (ft != null && (a.row == null || terminals[ft]!.excelRow == a.row)) {
-              a.tid = ft;
-              a.row = terminals[ft]!.excelRow;
-              a.unitName = terminals[ft]!.unitName;
-              a.how = 'file-number';
-            }
-          }
-          try {
-            File('$outputDir/ocr_debug.txt').writeAsStringSync(
-                '##### ${baseName(f.path)} => tid=${a.tid} how=${a.how} total=${a.val} ok=${a.ok} alt=$alt rotated=${workPath != f.path}\n'
-                '${a.debug}\n--- raw ML Kit ---\n${res.text}\n\n',
-                mode: FileMode.append);
-          } catch (_) {}
-
-          // نسخة الصورة اللي هتدخل الـ PDF (متظبطة الاتجاه)
-          final inRaw = f.path.startsWith('$rawImagesDir/');
-          final dst = inRaw ? f.path : '$rawImagesDir/wa_${baseName(f.path)}';
-          File localFile;
-          if (workPath != f.path) {
-            final noExt = dst.contains('.') ? dst.substring(0, dst.lastIndexOf('.')) : dst;
-            final jd = '$noExt.jpg';
-            File(workPath).copySync(jd);
-            if (jd != dst && inRaw) {
+          if (!isReceipt && !skipPay && autoRotate) {
+            for (final deg in const [0, 90, 270, 180]) {
+              if (stopReq) break;
+              final tp = '$tmpDir/w${wid}_rot_$deg.jpg';
               try {
-                File(dst).deleteSync();
+                final wrote = await fixImageAsync(f.path, tp, deg);
+                if (!wrote) continue;
+                final r2 = await recognizer.processImage(
+                  InputImage.fromFilePath(tp),
+                );
+                if ((receiptScore(r2.text) >= 2 ||
+                        findTerminalIn([r2.text]) != null) &&
+                    classifyReceipt(r2.text) != 'payment') {
+                  res = r2;
+                  workPath = tp;
+                  rotDeg = deg;
+                  isReceipt = true;
+                  break;
+                }
               } catch (_) {}
             }
-            localFile = File(jd);
-          } else if (inRaw || File(dst).existsSync()) {
-            localFile = File(dst);
-          } else {
-            await fixImageAsync(f.path, dst, 0); // نسخ + تصحيح EXIF لو لازم
-            localFile = File(dst);
           }
 
-          final item = ReceiptItem(
-            path: localFile.path,
-            tid: a.tid,
-            orderNum: a.tid != null ? terminals[a.tid]!.orderNum : null,
-            row: a.row,
-            unitName: a.unitName,
-            amount: a.val,
-            date: a.date,
-            key: key,
-            ok: a.ok,
-            how: a.how,
-            batches: a.batches,
-            alt: alt,
-            reprintSummary: hasReprint,
-            missingBatchClosed: !hasBatchClosed,
-          );
-          item.txn = a.txn;
-          item.cands = a.cands;
+          if (stopReq) break;
+          // v96: صورة واتساب مش مستند (مفيهاش علامة بنك أكيدة) → بتتشال خالص
+          var notDoc = false;
+          if (isReceipt &&
+              manualPaths == null &&
+              ign != 'keep' &&
+              !f.path.startsWith('$rawImagesDir/') &&
+              !looksLikeBankDoc(res.text)) {
+            isReceipt = false;
+            notDoc = true;
+          }
+          if (isReceipt) {
+            final key = '${baseName(f.path)}:${f.lengthSync()}';
+            final a = analyzeLines(toLines(res));
+            double? alt;
+            bool hasBatchClosed = _hasBatchClosedText(res.text);
+            bool hasReprint = RegExp(
+              r'REPRINT|SUMMARY|DUPLICATE',
+              caseSensitive: false,
+            ).hasMatch(res.text.toUpperCase());
 
-          _cachePut(key, _receiptToCache(item, workPath != f.path ? rotDeg : null));
-          applyFix(item, key);
-          rawReceipts.add(item);
-          processedItems.add(item); // يظهر فوراً (مؤقت) ويتنظّم في آخر المعالجة
-        } else if (skipPay) {
-          excludedPay.add(baseName(f.path));
-          _cachePut(fkey, {'k': 'pay'});
-          if (ign != 'drop') {
-            final igItem = ReceiptItem(
-              path: f.path,
-              key: fkey,
-              how: 'none',
-              ignoredDoc: true,
+            final needSecond = _needSecondRead(a, res.text, hasReprint);
+            if (needSecond && !stopReq) {
+              try {
+                final ep = '$tmpDir/w${wid}_enh.jpg';
+                await enhanceImageAsync(workPath, ep);
+                final res2 = await recognizer.processImage(
+                  InputImage.fromFilePath(ep),
+                );
+                final a2 = analyzeLines(toLines(res2));
+                if (_hasBatchClosedText(res2.text)) hasBatchClosed = true;
+                if (RegExp(
+                  r'REPRINT|SUMMARY|DUPLICATE',
+                  caseSensitive: false,
+                ).hasMatch(res2.text.toUpperCase()))
+                  hasReprint = true;
+                try {
+                  File('$outputDir/ocr_debug.txt').writeAsStringSync(
+                    '##### ${baseName(f.path)} (2nd read) total=${a2.val} ok=${a2.ok}\n',
+                    mode: FileMode.append,
+                  );
+                } catch (_) {}
+                alt = mergeSecondRead(a, a2);
+              } catch (_) {}
+            }
+
+            if (a.tid == null) {
+              final fnNum = int.tryParse(baseName(f.path).split('.').first);
+              final ft = fnNum != null ? numToTid[fnNum] : null;
+              if (ft != null &&
+                  (a.row == null || terminals[ft]!.excelRow == a.row)) {
+                a.tid = ft;
+                a.row = terminals[ft]!.excelRow;
+                a.unitName = terminals[ft]!.unitName;
+                a.how = 'file-number';
+              }
+            }
+            try {
+              File('$outputDir/ocr_debug.txt').writeAsStringSync(
+                '##### ${baseName(f.path)} => tid=${a.tid} how=${a.how} total=${a.val} ok=${a.ok} alt=$alt rotated=${workPath != f.path} ⏱ ${swF.elapsedMilliseconds}ms (OCR1 ${msOcr1}ms)\n'
+                '${a.debug}\n--- raw ML Kit ---\n${res.text}\n\n',
+                mode: FileMode.append,
+              );
+            } catch (_) {}
+
+            final inRaw = f.path.startsWith('$rawImagesDir/');
+            final dst = inRaw ? f.path : '$rawImagesDir/wa_${baseName(f.path)}';
+            File localFile;
+            if (workPath != f.path) {
+              final noExt = dst.contains('.')
+                  ? dst.substring(0, dst.lastIndexOf('.'))
+                  : dst;
+              final jd = '$noExt.jpg';
+              File(workPath).copySync(jd);
+              if (jd != dst && inRaw) {
+                try {
+                  File(dst).deleteSync();
+                } catch (_) {}
+              }
+              localFile = File(jd);
+            } else if (inRaw || File(dst).existsSync()) {
+              localFile = File(dst);
+            } else {
+              await fixImageAsync(f.path, dst, 0);
+              localFile = File(dst);
+            }
+
+            final item = ReceiptItem(
+              path: localFile.path,
+              tid: a.tid,
+              orderNum: a.tid != null ? terminals[a.tid]!.orderNum : null,
+              row: a.row,
+              unitName: a.unitName,
+              amount: a.val,
+              date: a.date,
+              key: key,
+              ok: a.ok,
+              how: a.how,
+              batches: a.batches,
+              alt: alt,
+              reprintSummary: hasReprint,
+              missingBatchClosed: !hasBatchClosed,
             );
-            ignoredItems.add(igItem);
-            processedItems.add(igItem); // يظهر فوراً (مؤقت)
+            item.txn = a.txn;
+            item.cands = a.cands;
+            item.multiNote = a.multiNote;
+
+            _cachePut(key, {
+              ..._receiptToCache(item, workPath != f.path ? rotDeg : null),
+              'g96': true, // اتعدّى فحص "مستند ولا لأ" بتاع v96
+            });
+            applyReceiptFix(item, fixes, key);
+            receiptAt[i] = item;
+            processedItems.add(item);
+          } else if (skipPay) {
+            excludedPay.add(baseName(f.path));
+            _cachePut(fkey, {'k': 'pay', 'auto': autoPay});
+            if (autoPay) _dbg('AUTO_DROP_PAY ${baseName(f.path)}');
+            if (ign != 'drop' && !autoPay) {
+              final igItem = ReceiptItem(
+                path: f.path,
+                key: fkey,
+                how: 'none',
+                ignoredDoc: true,
+              );
+              ignoredAt[i] = igItem;
+              processedItems.add(igItem);
+            }
+          } else {
+            _cachePut(fkey, {'k': 'none', 'ar': autoRotate});
+            try {
+              File('$outputDir/ocr_debug.txt').writeAsStringSync(
+                'SKIP(مش مستند) ${baseName(f.path)}${notDoc ? ' (كلمات قليلة من غير علامة بنك)' : ''} ⏱ ${swF.elapsedMilliseconds}ms (OCR1 ${msOcr1}ms)\n',
+                mode: FileMode.append,
+              );
+            } catch (_) {}
           }
-        } else {
-          _cachePut(fkey, {'k': 'none', 'ar': autoRotate});
+        } catch (e) {
+          warnings.add(
+            '${baseName(f.path)}: فشلت القراءة (${e.toString().split('\n').first})',
+          );
         }
-      } catch (e) {
-        warnings.add('${baseName(f.path)}: فشلت القراءة (${e.toString().split('\n').first})');
-      }
 
-      if (_scanCacheDirty >= 25) await saveScanCache();
-      if (!mounted) return;
-      setState(() {
-        progress = ((i + 1) / todo.length) * 0.5;
-        status = 'فحص OCR: ${i + 1} من ${todo.length}';
-      });
+        doneCount++;
+        if (_scanCacheDirty >= 25) await saveScanCache();
+        if (mounted) {
+          setState(() {
+            progress = (doneCount / todo.length) * 0.5;
+            status = 'فحص OCR: $doneCount من ${todo.length}$tag';
+          });
+        }
+      }
     }
 
+    try {
+      await Future.wait([
+        for (var w = 0; w < recognizers.length; w++) runWorker(w),
+      ]);
+    } finally {
+      for (final r in recognizers) {
+        await r.close();
+      }
+    }
+    for (final it in receiptAt) {
+      if (it != null) rawReceipts.add(it);
+    }
+    for (final ig in ignoredAt) {
+      if (ig != null) ignoredItems.add(ig);
+    }
+
+    final combined = mergeReviewedReceipts(rawReceipts, previousReceipts);
+    rawReceipts
+      ..clear()
+      ..addAll(combined);
     await saveScanCache();
-    for (final s in sysReads) {
-      if (s.amount == null) {
-        warnings.add('${s.file}: صورة سيستم (A2R Operations Console) بس مش قادر أقرا المبلغ - مش محسوبة كباتش');
-      }
-    }
-    await recognizer.close();
 
     // العناصر المؤقتة اللي ظهرت أثناء القراءة: بتتشال هنا وبتتضاف تاني مرتبة في آخر المعالجة
-    void dropProvisional() =>
-        processedItems.removeWhere((e) => rawReceipts.contains(e) || ignoredItems.contains(e));
+    void dropProvisional() => processedItems.removeWhere(
+      (e) => rawReceipts.contains(e) || ignoredItems.contains(e),
+    );
 
     if (stopReq) {
       dropProvisional();
       if (mounted) {
         setState(() {
           busy = false;
-          status = 'اتوقف الفحص. اضغط "بدء" لو عايز تبدأ من جديد.';
+          status = 'اتوقف الفحص. اضغط "فحص التقفيل" لو عايز تبدأ من جديد.';
         });
       }
       return;
@@ -7239,22 +12588,29 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       processedItems.addAll(ignoredItems);
       setState(() {
         busy = false;
-        status = 'تم فحص ${todo.length} صورة، ولم يتم العثور على إيصالات مطابقة.';
+        status =
+            'تم فحص ${todo.length} صورة، ولم يتم العثور على إيصالات مطابقة.';
       });
       return;
     }
 
-    regroupNewMachines();
-    for (final r in rawReceipts) {
-      refreshItemFromRegistry(r);
-    }
     // ═════════ المرحلة 2: التكرار وترقيم الماكينات ═════════
     setState(() => status = 'مراجعة التكرار وترقيم الماكينات...');
-    final prio = <String, int>{'manual': 0, 'terminal': 0, 'new-terminal': 0, 'fuzzy': 1, 'file-number': 2};
-    final withTid = rawReceipts.where((r) => r.tid != null && !r.userExcluded).toList();
+    final prio = <String, int>{
+      'manual': 0,
+      'terminal': 0,
+      'new-terminal': 0,
+      'fuzzy': 1,
+      'file-number': 2,
+    };
+    final withTid = rawReceipts
+        .where((r) => r.tid != null && !r.userExcluded)
+        .toList();
     withTid.sort((a, b) {
       final c = (prio[a.how] ?? 3).compareTo(prio[b.how] ?? 3);
-      return c != 0 ? c : rawReceipts.indexOf(a).compareTo(rawReceipts.indexOf(b));
+      return c != 0
+          ? c
+          : rawReceipts.indexOf(a).compareTo(rawReceipts.indexOf(b));
     });
 
     final taken = <int, ReceiptItem>{};
@@ -7267,9 +12623,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           (prev.amount - r.amount).abs() < 0.005 &&
           sameDay(prev, r)) {
         if (r.dupDecision == 'drop') {
-          r.userExcluded = true; // انت قررت قبل كده إنه مكرر (بيفضل ظاهر وتقدر ترجّعه)
+          r.userExcluded =
+              true; // انت قررت قبل كده إنه مكرر (بيفضل ظاهر وتقدر ترجّعه)
           r.dupOf = n;
-          warnings.add('${baseName(r.path)}: إيصال مكرر للماكينة $n (استبعدته قبل كده - تقدر ترجّعه)');
+          warnings.add(
+            '${baseName(r.path)}: إيصال مكرر للماكينة $n (استبعدته قبل كده - تقدر ترجّعه)',
+          );
         } else if (r.dupDecision == 'keep') {
           r.origTid = r.tid; // انت قررت قبل كده إنه باتش تاني حقيقي
           r.tid = null;
@@ -7278,8 +12637,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           // نفس الماكينة ونفس المبلغ = مشكوك إنه مكرر: بيدخل المراجعة (مش بيتستبعد)
           r.dupSuspect = true;
           r.dupOf = n;
-          warnings.add('${baseName(r.path)}: نفس الماكينة $n ونفس المبلغ '
-              '${r.amount.toStringAsFixed(2)} (مشكوك إنه مكرر) - راجعه من زر المراجعة');
+          warnings.add(
+            '${baseName(r.path)}: نفس الماكينة $n ونفس المبلغ '
+            '${r.amount.toStringAsFixed(2)} (مشكوك إنه مكرر) - راجعه من زر المراجعة',
+          );
         }
       } else {
         r.origTid = r.tid;
@@ -7303,13 +12664,20 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     for (final r in rawReceipts) {
       if (r.skip || r.userExcluded || r.tid != null || r.row == null) continue;
       if (r.conflict &&
-          (r.how == 'terminal' || r.how == 'new-terminal' || r.how == 'fuzzy' || r.dupDecision == 'keep')) {
+          (r.how == 'manual' ||
+              r.how == 'terminal' ||
+              r.how == 'new-terminal' ||
+              r.how == 'fuzzy' ||
+              r.dupDecision == 'keep')) {
         giveSuffix(r); // نفس الماكينة بمبلغ مختلف = باتش إضافي
         continue;
       }
       final free = <int>[];
-      for (final n in machineNums()) {
-        if (terminals[numToTid[n]!]!.excelRow == r.row && !taken.containsKey(n)) {
+      for (var n = 1; n <= machineCount; n++) {
+        final tn = numToTid[n];
+        if (tn != null &&
+            terminals[tn]!.excelRow == r.row &&
+            !taken.containsKey(n)) {
           free.add(n);
         }
       }
@@ -7333,24 +12701,47 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     for (final r in kept) {
       if (r.date != null) dateVotes[r.date!] = (dateVotes[r.date!] ?? 0) + 1;
     }
-    final mainDate = mostCommon(dateVotes.keys.expand((k) => List.filled(dateVotes[k]!, k)).toList())?.key;
+    final mainDate = mostCommon(
+      dateVotes.keys.expand((k) => List.filled(dateVotes[k]!, k)).toList(),
+    )?.key;
 
+    final nowD = DateTime.now();
+    final todayStr = '${nowD.day}.${nowD.month}';
     for (final r in kept) {
       final nm = baseName(r.path);
-      if (mainDate != null && r.date != null && r.date != mainDate && r.dateFix == null) {
-        r.dateOdd = true; // بيدخل المراجعة
-        r.dateMain = mainDate;
+      if (mainDate != null &&
+          r.date != null &&
+          r.date != mainDate &&
+          r.dateFix == null) {
+        if (mainDate == todayStr && _truncatedDay(r.date!, mainDate)) {
+          r.date = mainDate; // قراءة مقطوعة (1 بدل 18) مش تاريخ مختلف
+        } else {
+          r.dateOdd = true; // بيدخل المراجعة
+          r.dateMain = mainDate;
+        }
       }
       if (r.row != null && r.amount > 0) {
-        if (!r.ok) warnings.add('$nm: ${r.unitName} = ${r.amount.toStringAsFixed(2)} (راجع المبلغ يدوياً)');
+        if (!r.ok)
+          warnings.add(
+            '$nm: ${r.unitName} = ${r.amount.toStringAsFixed(2)} (راجع المبلغ يدوياً)',
+          );
         if (r.alt != null) {
-          warnings.add('$nm: القراءة التانية للمبلغ ${r.alt!.toStringAsFixed(2)} مختلفة عن ${r.amount.toStringAsFixed(2)} - راجع الصورة');
+          warnings.add(
+            '$nm: القراءة التانية للمبلغ ${r.alt!.toStringAsFixed(2)} مختلفة عن ${r.amount.toStringAsFixed(2)} - راجع الصورة',
+          );
         }
         if (r.how == 'extra-batch') {
-          warnings.add('$nm: الماكينة ${r.orderNum} ظهرت في صورة تانية بمبلغ مختلف - اتحسبت كباتش إضافي ${r.suffix}');
+          warnings.add(
+            '$nm: الماكينة ${r.orderNum} ظهرت في صورة تانية بمبلغ مختلف - اتحسبت كباتش إضافي ${r.suffix}',
+          );
         } else if (r.how == 'auto-number' || r.how == 'conflict') {
-          warnings.add('$nm: رقم الماكينة اتحدد تلقائياً (${r.orderNum}) - اتأكد منه');
-        } else if (r.weakId) {
+          warnings.add(
+            '$nm: رقم الماكينة اتحدد تلقائياً (${r.orderNum}) - اتأكد منه',
+          );
+        } else if (!(r.how == 'terminal' ||
+            r.how == 'new-terminal' ||
+            r.how == 'fuzzy' ||
+            r.how == 'manual')) {
           warnings.add('$nm: الوحدة اتحددت بالاسم/الميرشانت فقط');
         }
       } else {
@@ -7358,8 +12749,25 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       }
     }
 
+    if (stopReq) {
+      dropProvisional();
+      if (mounted) {
+        setState(() {
+          busy = false;
+          status = 'اتوقف الفحص. اضغط "فحص التقفيل" لو عايز تبدأ من جديد.';
+        });
+      }
+      return;
+    }
+
     // ═════════ المرحلة 3: إعادة التسمية (على مرحلتين عشان التعارض) ═════════
     setState(() => status = 'إعادة تسمية الصور وترتيبها...');
+    final cropBindings = <ReceiptItem, Map>{
+      for (final r in kept)
+        if (cropRecord(r.path) != null)
+          r: Map<String, dynamic>.from(cropRecord(r.path)!),
+    };
+    final cropOldNames = {for (final r in kept) r: baseName(r.path)};
     final moves = <ReceiptItem>[];
     final newNames = <ReceiptItem, String>{};
     var dupN = 0;
@@ -7385,11 +12793,29 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     for (final r in moves) {
       try {
         final dst = newNames[r]!;
-        if (File(dst).existsSync()) File(dst).deleteSync();
-        r.path = File(r.path).renameSync(dst).path;
+        if (File(dst).existsSync() && sameReceiptFileBytes(r.path, dst)) {
+          final redundant = r.path;
+          r.path = dst;
+          try {
+            File(redundant).deleteSync();
+          } catch (_) {}
+        } else {
+          if (File(dst).existsSync()) File(dst).deleteSync();
+          r.path = File(r.path).renameSync(dst).path;
+        }
       } catch (_) {}
     }
 
+    final movedCropNames = {
+      for (final r in kept) cropOldNames[r]!: baseName(r.path),
+    };
+    for (final e in cropBindings.entries)
+      bindMovedCropRecord(e.value, e.key.path, names: movedCropNames);
+    for (final r in kept) {
+      if (fixes.containsKey(r.key) ||
+          fixes.containsKey('image:${sourceIdentity(r.path)}'))
+        saveFix(r);
+    }
     dropProvisional();
     processedItems.addAll(kept);
     processedItems.addAll(ignoredItems);
@@ -7404,21 +12830,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       progress = 1.0;
     });
   }
-
-  Widget _card(String title, List<Widget> children) => Card(
-        margin: const EdgeInsets.only(bottom: 10),
-        child: Padding(
-          padding: const EdgeInsets.all(12),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Text(title, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
-              const SizedBox(height: 8),
-              ...children,
-            ],
-          ),
-        ),
-      );
 
   @override
   Widget build(BuildContext context) {
@@ -7436,37 +12847,16 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     );
   }
 
-  Widget _alertChip(BuildContext c, int id, String label, MaterialColor m) {
-    final sel = alertsOpen == id;
-    return InkWell(
-      borderRadius: BorderRadius.circular(16),
-      onTap: () => setState(() => alertsOpen = sel ? 0 : id),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-        decoration: BoxDecoration(
-          color: _tintBg(c, m, strong: sel),
-          borderRadius: BorderRadius.circular(16),
-          border: Border.all(color: _tintBorder(c, m), width: sel ? 2 : 1),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text(label, style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.bold, color: _tintFg(c, m))),
-            Icon(sel ? Icons.expand_less : Icons.expand_more, size: 16, color: _tintFg(c, m)),
-          ],
-        ),
-      ),
-    );
-  }
-
   Widget _buildScaffold(BuildContext context) {
     AppSettings.of(context);
     final xlsx = latestOutput('.xlsx');
     final pdf = latestOutput('.pdf');
     final reviewCount = processedItems.where((e) => e.needsReview).length;
+    final reviewOnlyEff = reviewOnly && reviewCount > 0;
+    final visItems = _visibleItems(reviewOnlyEff);
     _syncBadge(homeBadge, reviewCount);
-    _publishClosing(processedItems, sysReads);
-    final sysDiffs = sysDiffMap(processedItems);
+    _bellReconcileHome();
+    _publishClosing(processedItems);
     homeBusyG = busy;
     return Scaffold(
       appBar: AppBar(
@@ -7474,8 +12864,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         titleSpacing: 12,
         title: const AppTitle(),
         actions: [
+          const NotificationBellButton(),
           const HeaderButtons(),
-          _moreMenu(context, busy: busy, onLog: () => shareDebugLog(context)),
+          _moreMenu(context, busy: busy),
         ],
       ),
       bottomNavigationBar: _scanBar(
@@ -7492,255 +12883,352 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       body: ListView(
         padding: const EdgeInsets.fromLTRB(8, 6, 8, 8),
         children: [
-          _settingsCard([
-            _switchRow('فحص تلقائي (بيراقب الإيصالات الجديدة ويفحصها لوحده)', autoScan, (v) => _setAuto(v)),
-            const Divider(height: 4),
-            InkWell(
-              onTap: () => setState(() => settingsOpen = !settingsOpen),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 8),
-                child: Row(
-                  children: [
-                    const Icon(Icons.tune, size: 18),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                          'إعدادات المصدر • ${_periodLabel()} • ${customDir == null ? 'واتساب' : baseName(customDir!)}',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(fontSize: 13)),
-                    ),
-                    Icon(settingsOpen ? Icons.expand_less : Icons.expand_more),
-                  ],
-                ),
+          _settingsCollapsed(
+            context,
+            '${customDir != null ? baseName(customDir!) : _l(context, 'واتساب', 'WhatsApp')} • ${_periodLabel()}'
+            ' • ${_l(context, 'المخرجات', 'Output')}: ${customOut == null ? _l(context, 'الافتراضي', 'Default') : baseName(customOut!)}'
+            '${autoScan ? ' • ${_l(context, 'فحص تلقائي ✓', 'Auto-scan ✓')}' : ''}',
+            [
+              _switchRow(
+                'فحص تلقائي خفيف (يفحص الإيصال الجديد لوحده ويبعتلك إشعار بالنتيجة)',
+                autoScan,
+                (v) => _setAuto(v),
               ),
-            ),
-            if (settingsOpen) ...[
-              _periodRow(days, busy, (d) {
-                setState(() => days = d);
-                sharedDays.value = d;
-              }),
-              const Divider(height: 10),
-              _pathRow(Icons.folder_open, 'المصدر', customDir ?? 'واتساب (تلقائي)',
-                  busy ? null : pickFolder,
-                  onReset: customDir != null && !busy ? useWhatsApp : null),
-              _pathRow(Icons.drive_file_move_outline, 'الإخراج',
-                  customOut ?? '$defaultOutputDir (افتراضي)', busy ? null : pickOutFolder,
-                  onReset: customOut != null && !busy ? useDefaultOut : null,
-                  actions: [
-                    _pathAct(Icons.open_in_new, 'فتح فولدر الإخراج', 'Open output folder',
-                        () => openFolder(outputDir)),
-                    _pathAct(Icons.drive_file_move, 'نقل الملفات لفولدر', 'Move files to a folder',
-                        busy ? null : transferOutputs),
-                  ]),
-              _switchRow('فحص الصور المقلوبة (أبطأ)', autoRotate,
-                  busy ? null : (v) => setState(() => autoRotate = v)),
+              const Divider(height: 4),
+              _sourceChips(
+                context,
+                busy: busy,
+                days: days,
+                onDays: (d) {
+                  setState(() => days = d);
+                  sharedDays.value = d;
+                },
+                periodLabel: _periodLabel(),
+                sourcePath: customDir,
+                onPickSource: pickFolder,
+                onUseWhatsApp: useWhatsApp,
+              ),
+              _outputCard(
+                context,
+                busy: busy,
+                outPath: customOut ?? defaultOutputDir,
+                outIsDefault: customOut == null,
+                onPickOut: pickOutFolder,
+                onUseDefaultOut: useDefaultOut,
+                onOpenOut: () => openFolder(outputDir),
+              ),
+              _switchRow(
+                'فحص الصور المقلوبة (أبطأ)',
+                autoRotate,
+                busy ? null : (v) => setState(() => autoRotate = v),
+              ),
             ],
-          ]),
+          ),
           _runAllCard(),
           _statusBox(status),
           const SizedBox(height: 6),
           _statsRow(),
           const SizedBox(height: 6),
           _actionRow([
-            _quickBtn(Icons.insights, _l(context, 'التقرير', 'Report'),
-                processedItems.isEmpty && sysReads.isEmpty ? null : openClosingReport),
             _quickBtn(
-                Icons.table_chart,
-                'إكسيل',
-                xlsx == null
-                    ? null
-                    : () => openFile(xlsx,
-                        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')),
-            _quickBtn(Icons.picture_as_pdf, 'PDF',
-                pdf == null ? null : () => openFile(pdf, 'application/pdf')),
-            _quickBtn(Icons.chat, 'واتساب', busy ? null : sendToWhatsApp),
-            _quickBtn(Icons.fact_check, 'مراجعة ($reviewCount)', openReview),
-            _quickBtn(Icons.add_photo_alternate, 'يدوي', busy ? null : pickManualImages),
+              Icons.add_photo_alternate_outlined,
+              'يدوي',
+              busy ? null : pickManualImages,
+              primary: true,
+            ),
+            _quickBtn(
+              Icons.drive_file_move_outlined,
+              _l(context, 'نقل', 'Move'),
+              busy ? null : transferOutputs,
+              primary: true,
+            ),
+            _quickBtn(
+              Icons.chat_outlined,
+              'إرسال الكل',
+              busy ? null : sendToWhatsApp,
+              primary: true,
+            ),
+            _actionDivider(),
+            _quickBtn(
+              Icons.insights,
+              _l(context, 'التقرير', 'Report'),
+              processedItems.isEmpty ? null : openClosingReport,
+            ),
+            _quickBtn(
+              Icons.table_chart_outlined,
+              'إكسيل',
+              xlsx == null
+                  ? null
+                  : () => openFile(
+                      xlsx,
+                      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                    ),
+            ),
+            _quickBtn(
+              Icons.picture_as_pdf_outlined,
+              'PDF',
+              pdf == null ? null : () => openFile(pdf, 'application/pdf'),
+            ),
           ]),
           if (processedItems.isNotEmpty) ...[
             const SizedBox(height: 4),
-            _filterRow(reviewOnly, processedItems.length, reviewCount, (v) => setState(() => reviewOnly = v)),
-            _reviewTools(context,
-                hint: reviewCount > 0
-                    ? _l(context, '💡 اسحب إيصال المراجعة: صح ✓ في ناحية وغلط ✗ في الناحية التانية',
-                        '💡 Swipe a review receipt: OK ✓ one way, wrong ✗ the other')
-                    : '',
-                count: reviewCount,
-                reviewOnly: reviewOnly,
-                busy: busy,
-                onRestOk: _markRestOk),
-          ],
-          if (missingTerminals.isNotEmpty || warnings.isNotEmpty || sysDiffs.values.any((d) => !d.match))
-            Padding(
-              padding: const EdgeInsets.only(top: 10),
-              child: Wrap(
-                spacing: 8,
-                runSpacing: 6,
-                children: [
-                  if (missingTerminals.isNotEmpty)
-                    _alertChip(context, 1, '⚠️ ناقص ${missingTerminals.length}', Colors.amber),
-                  if (warnings.isNotEmpty) _alertChip(context, 2, '📝 ملاحظات ${warnings.length}', Colors.orange),
-                  if (sysDiffs.values.any((d) => !d.match))
-                    _alertChip(context, 3, '🖥️ فرق السيستم ${sysDiffs.values.where((d) => !d.match).length}', Colors.red),
-                ],
-              ),
+            Wrap(
+              spacing: 6,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                _filterRowCompact(
+                  reviewOnlyEff,
+                  processedItems.length,
+                  reviewCount,
+                  (v) => setState(() => reviewOnly = v),
+                ),
+              ],
             ),
-          if (alertsOpen == 1 && missingTerminals.isNotEmpty) ...[
-            const SizedBox(height: 10),
-            Container(
-              padding: const EdgeInsets.all(10),
-              decoration: BoxDecoration(
-                color: _tintBg(context, Colors.amber),
-                border: Border.all(color: _tintBorder(context, Colors.amber)),
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    '⚠️ ماكينات ناقصة (${missingTerminals.length} من ${terminals.length}):',
-                    style: TextStyle(
-                      fontWeight: FontWeight.bold,
-                      color: _tintFg(context, Colors.amber),
-                    ),
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    missingTerminals
-                        .map((n) => '$n (${terminals[numToTid[n]]?.unitName ?? ''})')
-                        .join(' ، '),
-                    style: const TextStyle(fontSize: 13),
-                  ),
-                ],
-              ),
+            _reviewTools(
+              context,
+              hint: reviewCount > 0
+                  ? _l(
+                      context,
+                      '💡 اسحب إيصال المراجعة: صح ✓ في ناحية وغلط ✗ في الناحية التانية',
+                      '💡 Swipe a review receipt: OK ✓ one way, wrong ✗ the other',
+                    )
+                  : '',
+              count: reviewCount,
+              reviewOnly: reviewOnlyEff,
+              busy: busy,
+              onRestOk: _markRestOk,
+            ),
+            _listTools(
+              context,
+              remaining: reviewCount,
+              total: processedItems.length,
+              controller: _searchCtl,
+              onQuery: (v) => setState(() => _q = v),
+              sort: _sort,
+              sortLabels: [
+                _l(context, 'الترتيب الأصلي', 'Original order'),
+                _l(context, 'رقم الماكينة', 'Machine number'),
+                _l(context, 'المراجعة أولاً', 'Review first'),
+                _l(context, 'المبلغ الأكبر', 'Largest amount'),
+              ],
+              onSort: (v) => setState(() => _sort = v),
             ),
           ],
-          if (alertsOpen == 2 && warnings.isNotEmpty) ...[
-            const SizedBox(height: 10),
-            Container(
-              constraints: const BoxConstraints(maxHeight: 130),
-              padding: const EdgeInsets.all(8),
-              decoration: BoxDecoration(
-                color: _tintBg(context, Colors.orange, soft: true),
-                border: Border.all(color: _tintBorder(context, Colors.orange)),
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: SingleChildScrollView(
-                child: Text(warningsText(), style: const TextStyle(fontSize: 12)),
-              ),
-            ),
-          ],
-          if (alertsOpen == 3 && sysDiffs.values.any((d) => !d.match)) ...[
-            const SizedBox(height: 10),
-            Container(
-              padding: const EdgeInsets.all(10),
-              decoration: BoxDecoration(
-                color: _tintBg(context, Colors.red, soft: true),
-                border: Border.all(color: _tintBorder(context, Colors.red)),
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text('🖥️ فرق بين الباتشات وصورة السيستم:',
-                      style: TextStyle(fontWeight: FontWeight.bold, color: _tintFg(context, Colors.red))),
-                  const SizedBox(height: 4),
-                  for (final d in (sysDiffs.values.where((d) => !d.match).toList()..sort((a, b) => a.num.compareTo(b.num))))
-                    Padding(
-                      padding: const EdgeInsets.only(top: 2),
-                      child: Text('ماكينة ${d.num} - ${terminals[numToTid[d.num]]?.unitName ?? ''}: ${_sysDiffText(d)}',
-                          style: const TextStyle(fontSize: 13)),
-                    ),
-                ],
-              ),
-            ),
-          ],
+          _alertStrip(),
           const SizedBox(height: 10),
-          for (final item in processedItems.where((e) => !reviewOnly || e.needsReview))
-            _swipeWrap(item, Card(
-              margin: const EdgeInsets.symmetric(vertical: 4),
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(12),
-                side: BorderSide(
-                  color: item.reprintSummary 
-                      ? Colors.red 
-                      : (item.missingBatchClosed ? Colors.orange : _unitColor(item.row)), 
-                  width: item.reprintSummary ? 3.0 : (item.missingBatchClosed ? 2.5 : 1.5)
-                ),
+          if (processedItems.isEmpty && busy) const _SkeletonList(),
+          if (processedItems.isEmpty && !busy)
+            _emptyState(
+              context,
+              Icons.receipt_long,
+              _l(context, 'مفيش إيصالات لسه', 'No receipts yet'),
+              _l(
+                context,
+                'اضغط "فحص التقفيل" علشان نقرا الباتشات.',
+                'Tap "Scan closing" to read the batches.',
               ),
-              color: item.reprintSummary ? _tintBg(context, Colors.red, soft: true) : null,
-              child: ListTile(
-                onTap: () => editReceipt(item),
-                leading: Image.file(
-                  File(item.path),
-                  width: 48,
-                  height: 48,
-                  fit: BoxFit.cover,
+            ),
+          if (processedItems.isNotEmpty && visItems.isEmpty)
+            Padding(
+              padding: const EdgeInsets.all(24),
+              child: Center(
+                child: w.Text(_l(context, 'مفيش نتايج.', 'No results.')),
+              ),
+            ),
+          for (final item in visItems)
+            _swipeWrap(
+              item,
+              Card(
+                margin: const EdgeInsets.symmetric(vertical: 2),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                  side: BorderSide(
+                    color: item.reprintSummary
+                        ? _tone(context, Colors.red)
+                        : (item.missingBatchClosed
+                              ? kReviewTone
+                              : Theme.of(context).colorScheme.outlineVariant),
+                    width: item.reprintSummary
+                        ? 2.0
+                        : (item.missingBatchClosed ? 1.5 : 1.0),
+                  ),
                 ),
-                title: Text(
-                  item.ignoredDoc || item.ign == 'drop'
-                      ? 'مستند متجاهل - ${baseName(item.path)}'
-                      : 'ماكينة ${item.orderNum ?? '؟'} - ${item.unitName ?? 'وحدة غير معروفة'}',
-                  style: const TextStyle(fontWeight: FontWeight.bold),
-                ),
-                subtitle: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(subtitleOf(item)),
-                    if (item.counts && !item.userExcluded) _sysDiffBadge(context, sysDiffs[_numOfItem(item)]),
-                  ],
-                ),
-                trailing: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (item.userExcluded)
-                      IconButton(
-                        tooltip: tr('رجّعه (احتسبه)'),
-                        icon: const Icon(Icons.undo, color: Colors.red),
-                        onPressed: busy
-                            ? null
-                            : () async {
-                                if (item.ign == 'drop') {
-                                  keepIgnored(item);
-                                  setState(() {});
-                                } else {
-                                  keepAsExtraBatch(item, processedItems);
-                                  await rebuildFiles();
-                                }
-                              },
+                clipBehavior: Clip.antiAlias,
+                color: item.reprintSummary
+                    ? _tintBg(context, Colors.red, soft: true)
+                    : null,
+                child: AnimatedContainer(
+                  duration: const Duration(milliseconds: 350),
+                  decoration: BoxDecoration(
+                    border: BorderDirectional(
+                      start: BorderSide(
+                        color: _itemStatusColor(item),
+                        width: 4,
                       ),
-                    if (item.needsReview)
-                      Icon(Icons.warning_amber, color: _tintBorder(context, Colors.orange))
-                    else if (item.ignoredDoc || item.ign == 'drop' || item.userExcluded)
-                      const Icon(Icons.remove_circle_outline, color: Colors.grey)
-                    else if (item.tid != null && item.amount > 0)
-                      const Icon(Icons.check_circle, color: Colors.green)
-                    else
-                      const Icon(Icons.cancel, color: Colors.red),
-                    IconButton(
-                      icon: Icon(Icons.edit, color: Theme.of(context).colorScheme.primary),
-                      onPressed: () => editReceipt(item),
                     ),
-                    PopupMenuButton<String>(
-                      tooltip: tr('المزيد'),
-                      padding: EdgeInsets.zero,
-                      onSelected: (v) {
-                        if (v == 'open') {
-                          openFile(item.path, 'image/*');
-                        } else if (v == 'share') {
-                          shareOneReceipt(item);
-                        }
-                      },
-                      itemBuilder: (_) => [
-                        PopupMenuItem(value: 'open', child: w.Text(_l(context, 'فتح الصورة', 'Open image'))),
-                        PopupMenuItem(value: 'share', child: w.Text(_l(context, 'إرسال الصورة', 'Send image'))),
+                  ),
+                  child: ListTile(
+                    dense: true,
+                    visualDensity: VisualDensity.compact,
+                    contentPadding: const EdgeInsetsDirectional.fromSTEB(
+                      10,
+                      0,
+                      2,
+                      0,
+                    ),
+                    onTap: () => editReceipt(item),
+                    leading: ClipRRect(
+                      borderRadius: BorderRadius.circular(8),
+                      child: _ReceiptThumb(
+                        key: ValueKey(item.path),
+                        path: item.path,
+                        load: !busy,
+                      ),
+                    ),
+                    title: Row(
+                      children: [
+                        Container(
+                          width: 10,
+                          height: 10,
+                          margin: const EdgeInsetsDirectional.only(end: 8),
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: _unitColor(item.row),
+                          ),
+                        ),
+                        Flexible(
+                          child: Text(
+                            item.ignoredDoc || item.ign == 'drop'
+                                ? 'مستند متجاهل - ${baseName(item.path)}'
+                                : (item.orderNum != null
+                                      ? machineLabel(
+                                          item.orderNum,
+                                          item.unitName,
+                                        )
+                                      : (item.unitName ?? 'وحدة غير معروفة')),
+                            style: const TextStyle(fontWeight: FontWeight.bold),
+                          ),
+                        ),
+                        if (item.needsReview)
+                          Padding(
+                            padding: const EdgeInsetsDirectional.only(start: 6),
+                            child: Icon(
+                              Icons.swipe,
+                              size: 14,
+                              color: Theme.of(context)
+                                  .colorScheme
+                                  .onSurfaceVariant,
+                            ),
+                          ),
                       ],
                     ),
-                  ],
+                    subtitle: _receiptSubtitle(item),
+                    trailing: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (item.userExcluded)
+                          IconButton(
+                            tooltip: tr('رجّعه (احتسبه)'),
+                            icon: Icon(
+                              Icons.undo,
+                              color: _tone(context, Colors.red),
+                            ),
+                            onPressed: busy
+                                ? null
+                                : () async {
+                                    if (item.ign == 'drop') {
+                                      keepIgnored(item);
+                                      setState(() {});
+                                      _saveClosing(force: true);
+                                    } else {
+                                      keepAsExtraBatch(item, processedItems);
+                                      await rebuildFiles();
+                                    }
+                                  },
+                          ),
+                        if (item.needsReview)
+                          Icon(
+                            Icons.warning_amber,
+                            color: _tintBorder(context, kReviewTone),
+                          )
+                        else if (item.ignoredDoc ||
+                            item.ign == 'drop' ||
+                            item.userExcluded)
+                          Icon(
+                            Icons.remove_circle_outline,
+                            color: Theme.of(context).colorScheme.outline,
+                          )
+                        else if (item.tid != null && item.amount > 0)
+                          Icon(
+                            Icons.check_circle,
+                            color: _tone(context, Colors.green),
+                          )
+                        else
+                          Icon(Icons.cancel, color: _tone(context, Colors.red)),
+                        PopupMenuButton<String>(
+                          tooltip: tr('المزيد'),
+                          padding: EdgeInsets.zero,
+                          onSelected: (v) {
+                            if (v == 'edit') {
+                              editReceipt(item);
+                            } else if (v == 'open') {
+                              openFile(item.path, 'image/*');
+                            } else if (v == 'share') {
+                              shareOneReceipt(item);
+                            } else if (v == 'retid') {
+                              reReadTerminal(item);
+                            } else if (v == 'rescan') {
+                              rescanSingleReceipt(item);
+                            }
+                          },
+                          itemBuilder: (_) => [
+                            PopupMenuItem(
+                              value: 'edit',
+                              child: w.Text(_l(context, 'تعديل', 'Edit')),
+                            ),
+                            PopupMenuItem(
+                              value: 'open',
+                              child: w.Text(
+                                _l(context, 'فتح الصورة', 'Open image'),
+                              ),
+                            ),
+                            PopupMenuItem(
+                              value: 'share',
+                              child: w.Text(
+                                _l(context, 'إرسال الصورة', 'Send image'),
+                              ),
+                            ),
+                            PopupMenuItem(
+                              value: 'retid',
+                              enabled: !busy,
+                              child: w.Text(
+                                _l(
+                                  context,
+                                  'إعادة قراءة الترمنل',
+                                  'Re-read terminal',
+                                ),
+                              ),
+                            ),
+                            PopupMenuItem(
+                              value: 'rescan',
+                              enabled: !busy,
+                              child: w.Text(
+                                _l(
+                                  context,
+                                  'إعادة فحص الصورة دي فقط',
+                                  'Rescan this image only',
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
                 ),
               ),
-            )),
+            ),
           const SizedBox(height: 64),
         ],
       ),
@@ -7757,15 +13245,53 @@ class FolderPicker extends StatefulWidget {
   State<FolderPicker> createState() => _FolderPickerState();
 }
 
+String? _lastPickedFolder; // آخر فولدر اتختار (في الجلسة دي)
+
 class _FolderPickerState extends State<FolderPicker> {
   late String path = widget.start;
   List<Directory> dirs = [];
   String? error;
+  String q = '';
+  final TextEditingController _search = TextEditingController();
+  final ScrollController _crumbs = ScrollController();
+  final List<List<Object>> shortcuts = []; // [أيقونة، اسم، مسار]
 
   @override
   void initState() {
     super.initState();
     load();
+    _buildShortcuts();
+  }
+
+  @override
+  void dispose() {
+    _search.dispose();
+    _crumbs.dispose();
+    super.dispose();
+  }
+
+  void _buildShortcuts() {
+    void add(IconData ic, String name, String p) {
+      try {
+        if (Directory(p).existsSync() && !shortcuts.any((e) => e[2] == p))
+          shortcuts.add([ic, name, p]);
+      } catch (_) {}
+    }
+
+    try {
+      for (final d in findWhatsAppDocDirs()) {
+        add(Icons.chat, 'واتساب - مستندات', d.path);
+        break;
+      }
+      for (final d in findWhatsAppImageDirs()) {
+        add(Icons.photo_library_outlined, 'واتساب - صور', d.path);
+        break;
+      }
+    } catch (_) {}
+    add(Icons.download, 'Download', '$root/Download');
+    add(Icons.description_outlined, 'Documents', '$root/Documents');
+    if (_lastPickedFolder != null)
+      add(Icons.history, 'آخر اختيار', _lastPickedFolder!);
   }
 
   void load() {
@@ -7775,8 +13301,12 @@ class _FolderPickerState extends State<FolderPicker> {
           .whereType<Directory>()
           .where((d) => !baseName(d.path).startsWith('.'))
           .toList();
-      l.sort((a, b) =>
-          baseName(a.path).toLowerCase().compareTo(baseName(b.path).toLowerCase()));
+      l.sort(
+        (a, b) =>
+            baseName(a.path)
+                .toLowerCase()
+                .compareTo(baseName(b.path).toLowerCase()),
+      );
       dirs = l;
       error = null;
     } catch (_) {
@@ -7785,66 +13315,272 @@ class _FolderPickerState extends State<FolderPicker> {
     }
   }
 
-  void go(String p) => setState(() {
-        path = p;
-        load();
-      });
+  void go(String p) {
+    setState(() {
+      path = p;
+      q = '';
+      _search.clear();
+      load();
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_crumbs.hasClients) _crumbs.jumpTo(_crumbs.position.maxScrollExtent);
+    });
+  }
+
+  List<List<String>> _crumbList() {
+    final out = <List<String>>[];
+    var base = '';
+    var rest = path;
+    if (path == root || path.startsWith('$root/')) {
+      out.add(['الذاكرة', root]);
+      base = root;
+      rest = path.substring(root.length);
+    }
+    var cur = base;
+    for (final seg in rest.split('/').where((e) => e.isNotEmpty)) {
+      cur = '$cur/$seg';
+      out.add([seg, cur]);
+    }
+    if (out.isEmpty) out.add(['/', '/']);
+    return out;
+  }
+
+  Future<void> _newFolder() async {
+    final ctl = TextEditingController();
+    final name = await showDialog<String>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('فولدر جديد'),
+        content: TextField(
+          controller: ctl,
+          autofocus: true,
+          decoration: const InputDecoration(hintText: 'اسم الفولدر'),
+          onSubmitted: (v) => Navigator.pop(c, v),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(c),
+            child: const Text('إلغاء'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(c, ctl.text),
+            child: const Text('إنشاء'),
+          ),
+        ],
+      ),
+    );
+    final n = name?.trim() ?? '';
+    if (n.isEmpty || n.contains('/')) return;
+    try {
+      Directory('$path/$n').createSync();
+      go('$path/$n');
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: w.Text('مش قادر أعمل الفولدر ده هنا.')),
+        );
+      }
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
     final canUp = path.length > root.length;
+    final shown = q.trim().isEmpty
+        ? dirs
+        : dirs
+              .where(
+                (d) =>
+                    baseName(d.path)
+                        .toLowerCase()
+                        .contains(q.trim().toLowerCase()),
+              )
+              .toList();
+    final crumbs = _crumbList();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_crumbs.hasClients) _crumbs.jumpTo(_crumbs.position.maxScrollExtent);
+    });
     return Scaffold(
-      appBar: AppBar(title: const Text('اختيار فولدر')),
-      body: SafeArea(
-        child: Column(
-          children: [
-            Padding(
-              padding: const EdgeInsets.all(12),
-              child: Text(path, textDirection: TextDirection.ltr),
-            ),
-            if (error != null)
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 12),
-                child: Text(error!),
+      appBar: AppBar(
+        toolbarHeight: 54,
+        title: const Text('اختيار فولدر'),
+        actions: [
+          const HeaderButtons(),
+          IconButton(
+            tooltip: 'فولدر جديد',
+            icon: const Icon(Icons.create_new_folder_outlined),
+            onPressed: _newFolder,
+          ),
+        ],
+      ),
+      bottomNavigationBar: Material(
+        elevation: 8,
+        child: SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+            child: FilledButton.icon(
+              onPressed: () {
+                _lastPickedFolder = path;
+                Navigator.pop(context, path);
+              },
+              icon: const Icon(Icons.check),
+              label: w.Text(
+                'اختيار "${baseName(path)}"',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
               ),
-            Expanded(
+              style: FilledButton.styleFrom(
+                minimumSize: const Size(double.infinity, 50),
+                textStyle: const TextStyle(fontSize: 16),
+              ),
+            ),
+          ),
+        ),
+      ),
+      body: Column(
+        children: [
+          // مسار قابل للضغط (breadcrumb)
+          Directionality(
+            textDirection: TextDirection.ltr,
+            child: SizedBox(
+              height: 44,
               child: ListView(
+                controller: _crumbs,
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.symmetric(horizontal: 8),
                 children: [
-                  if (canUp)
-                    ListTile(
-                      leading: const Icon(Icons.arrow_upward),
-                      title: const Text('..'),
-                      onTap: () => go(Directory(path).parent.path),
+                  for (var i = 0; i < crumbs.length; i++) ...[
+                    if (i > 0)
+                      Icon(
+                        Icons.chevron_right,
+                        size: 18,
+                        color: cs.onSurfaceVariant,
+                      ),
+                    Center(
+                      child: ActionChip(
+                        label: w.Text(
+                          crumbs[i][0],
+                          style: const TextStyle(fontSize: 13),
+                        ),
+                        visualDensity: VisualDensity.compact,
+                        backgroundColor: i == crumbs.length - 1
+                            ? cs.primaryContainer
+                            : null,
+                        onPressed: i == crumbs.length - 1
+                            ? null
+                            : () => go(crumbs[i][1]),
+                      ),
                     ),
-                  for (final d in dirs)
-                    ListTile(
-                      leading: const Icon(Icons.folder),
-                      title: Text(baseName(d.path), textDirection: TextDirection.ltr),
-                      onTap: () => go(d.path),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          if (shortcuts.isNotEmpty)
+            SizedBox(
+              height: 42,
+              child: ListView(
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                children: [
+                  for (final sc in shortcuts)
+                    Padding(
+                      padding: const EdgeInsetsDirectional.only(end: 6),
+                      child: ActionChip(
+                        avatar: Icon(sc[0] as IconData, size: 18),
+                        label: w.Text(
+                          sc[1] as String,
+                          style: const TextStyle(fontSize: 13),
+                        ),
+                        visualDensity: VisualDensity.compact,
+                        onPressed: () => go(sc[2] as String),
+                      ),
                     ),
                 ],
               ),
             ),
+          if (dirs.length > 6 || q.isNotEmpty)
             Padding(
-              padding: const EdgeInsets.all(12),
-              child: FilledButton(
-                onPressed: () => Navigator.pop(context, path),
-                child: const Text('اختيار هذا الفولدر'),
+              padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
+              child: SizedBox(
+                height: 40,
+                child: TextField(
+                  controller: _search,
+                  onChanged: (v) => setState(() => q = v),
+                  decoration: InputDecoration(
+                    isDense: true,
+                    hintText: 'بحث في الفولدرات',
+                    prefixIcon: const Icon(Icons.search, size: 20),
+                    contentPadding: const EdgeInsets.symmetric(vertical: 8),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                  ),
+                ),
               ),
             ),
-          ],
-        ),
+          if (error != null)
+            Padding(
+              padding: const EdgeInsets.all(12),
+              child: w.Text(error!, style: TextStyle(color: cs.error)),
+            ),
+          Expanded(
+            child: ListView(
+              children: [
+                if (canUp)
+                  ListTile(
+                    leading: const Icon(Icons.arrow_upward),
+                    title: const Text('..'),
+                    onTap: () => go(Directory(path).parent.path),
+                  ),
+                for (final d in shown)
+                  ListTile(
+                    leading: const Icon(Icons.folder),
+                    title: Text(
+                      baseName(d.path),
+                      textDirection: TextDirection.ltr,
+                    ),
+                    onTap: () => go(d.path),
+                  ),
+                if (shown.isEmpty && error == null)
+                  Padding(
+                    padding: const EdgeInsets.all(32),
+                    child: Column(
+                      children: [
+                        Icon(
+                          Icons.folder_open,
+                          size: 48,
+                          color: cs.onSurfaceVariant,
+                        ),
+                        const SizedBox(height: 8),
+                        w.Text(
+                          q.isEmpty
+                              ? 'مفيش فولدرات جوه الفولدر ده'
+                              : 'مفيش نتايج للبحث',
+                          style: TextStyle(color: cs.onSurfaceVariant),
+                        ),
+                      ],
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ],
       ),
     );
   }
 }
 
-
 // ───────────────────── شاشة المراجعة ─────────────────────
 // ───────── صورة بتتكبّر (قرصة بصباعين + دبل تاب) علشان تشوف تفاصيل الباتش ─────────
 class ZoomableImage extends StatefulWidget {
   final String path;
-  const ZoomableImage({super.key, required this.path});
+  final ValueChanged<bool>?
+  onZoom; // بيبلّغ لما الصورة تتكبّر/ترجع (علشان السحب بين الباتشات)
+  final List<String>?
+  paths; // لو موجودة: بتتعرض بدل الصورة الأصلية (الباتشات بعد القص، جنب بعض)
+  const ZoomableImage({super.key, required this.path, this.onZoom, this.paths});
 
   @override
   State<ZoomableImage> createState() => _ZoomableImageState();
@@ -7853,9 +13589,25 @@ class ZoomableImage extends StatefulWidget {
 class _ZoomableImageState extends State<ZoomableImage> {
   final _tc = TransformationController();
   Offset _tap = Offset.zero;
+  bool _zoomedNow = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _tc.addListener(_onTc);
+  }
+
+  void _onTc() {
+    final z = _tc.value.getMaxScaleOnAxis() > 1.05;
+    if (z != _zoomedNow) {
+      _zoomedNow = z;
+      widget.onZoom?.call(z);
+    }
+  }
 
   @override
   void dispose() {
+    _tc.removeListener(_onTc);
     _tc.dispose();
     super.dispose();
   }
@@ -7881,11 +13633,27 @@ class _ZoomableImageState extends State<ZoomableImage> {
         minScale: 1,
         maxScale: 12,
         child: Center(
-          child: Image.file(
-            File(widget.path),
-            fit: BoxFit.contain,
-            filterQuality: FilterQuality.high,
-          ),
+          child: (widget.paths != null && widget.paths!.isNotEmpty)
+              ? Row(
+                  children: [
+                    for (final pp in widget.paths!)
+                      Expanded(
+                        child: Padding(
+                          padding: const EdgeInsets.all(2),
+                          child: Image.file(
+                            File(pp),
+                            fit: BoxFit.contain,
+                            filterQuality: FilterQuality.high,
+                          ),
+                        ),
+                      ),
+                  ],
+                )
+              : Image.file(
+                  File(widget.path),
+                  fit: BoxFit.contain,
+                  filterQuality: FilterQuality.high,
+                ),
         ),
       ),
     );
@@ -7911,11 +13679,905 @@ class ReceiptZoomPage extends StatelessWidget {
   }
 }
 
+class CropEditor extends StatefulWidget {
+  final String path;
+  final List<MergeCand> cands; // باقي الباتشات اللي ينفع تتضم جنب ده
+  final void Function(CropResult?) onDone; // null = إلغاء
+  final bool inline; // جوه شاشة المراجعة: من غير معاينة سفلية (النتيجة بتظهر في الصورة بعد التطبيق)
+  const CropEditor({
+    super.key,
+    required this.path,
+    required this.onDone,
+    this.cands = const <MergeCand>[],
+    this.inline = false,
+  });
+
+  @override
+  State<CropEditor> createState() => _CropEditorState();
+}
+
+class _CropEditorState extends State<CropEditor> {
+  String err = '';
+  bool _tapMode = true;
+  final List<Offset> _tapPoints = [];
+  List<int> _tapLabels = [1, 2, 4, 3];
+  String _tapError = '';
+  int _pendingTurns = 0, _previewSerial = 0;
+  final TransformationController _cropTransform = TransformationController();
+  final List<String> _previewTemps = [];
+  Uint8List? _previewBytes;
+  String? prev;
+  double iw = 1, ih = 1;
+  List<List<double>> qs = <List<double>>[List<double>.from(kFullQuad)];
+  int sel = 0; // الباتش المختار حاليًا
+  bool loading = true, failed = false, autoFound = false, busy = false;
+  double conf = 1.0; // ثقة التحديد التلقائي
+  final List<List<List<double>>> _hist = <List<List<double>>>[]; // للتراجع
+
+  void _snap() {
+    _hist.add([for (final q in qs) List<double>.from(q)]);
+    if (_hist.length > 30) _hist.removeAt(0);
+  }
+
+  void _undo() {
+    if (_hist.isEmpty) return;
+    setState(() {
+      qs = _hist.removeLast();
+      if (sel >= qs.length) sel = 0;
+    });
+    _schedule();
+  }
+
+  int drag = -1;
+  int _seq = 0;
+  List<Uint8List> outs = <Uint8List>[];
+  List<String> merged = <String>[]; // مسارات الصور المضمومة
+  final Map<String, List<Uint8List>> mb = <String, List<Uint8List>>{};
+  Timer? _t;
+
+  @override
+  void initState() {
+    super.initState();
+    _init(true);
+  }
+
+  String _labelOf(String p) {
+    for (final c in widget.cands) {
+      if (c.path == p) return '${c.label} • ${c.sub}';
+    }
+    return baseName(p);
+  }
+
+  // صفحات صورة مضمومة (بقصها اليدوي لو فيه، أو التلقائي)
+  Future<void> _loadMb(String p) async {
+    if (mb.containsKey(p)) return;
+    try {
+      final l = selectedPdfPages(p);
+      mb[p] = <Uint8List>[for (final f in l) File(f).readAsBytesSync()];
+    } catch (_) {
+      mb[p] = <Uint8List>[];
+    }
+  }
+
+  Future<void> _pickMerge() async {
+    final avail = widget.cands.where((c) => !merged.contains(c.path)).toList();
+    if (avail.isEmpty) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('مفيش باتشات تانية تتضم.')));
+      return;
+    }
+    final pick = await showModalBottomSheet<MergeCand>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => SafeArea(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.of(ctx).size.height * 0.75,
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Padding(
+                padding: EdgeInsets.all(12),
+                child: Text(
+                  'اختار الباتش اللي هيتضم جنب ده في الـ PDF',
+                  style: TextStyle(fontWeight: FontWeight.bold),
+                ),
+              ),
+              Flexible(
+                child: ListView(
+                  shrinkWrap: true,
+                  children: [
+                    for (final c in avail)
+                      ListTile(
+                        leading: SizedBox(
+                          width: 44,
+                          height: 56,
+                          child: Image.file(
+                            File(c.path),
+                            cacheWidth: 120,
+                            fit: BoxFit.cover,
+                          ),
+                        ),
+                        title: Text(c.label),
+                        subtitle: Text(c.sub),
+                        onTap: () => Navigator.pop(ctx, c),
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (pick == null || !mounted) return;
+    setState(() => busy = true);
+    await _loadMb(pick.path);
+    if (!mounted) return;
+    if (mb[pick.path]?.isEmpty ?? true) {
+      setState(() => busy = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'راجع صورة الباتش المضموم واختار الأصل أو نتيجة سكنر يدوي محفوظة الأول.',
+          ),
+        ),
+      );
+      return;
+    }
+    setState(() {
+      merged.add(pick.path);
+      busy = false;
+    });
+  }
+
+  @override
+  void dispose() {
+    _t?.cancel();
+    _cropTransform.dispose();
+    for (final p in _previewTemps) {
+      try {
+        File(p).deleteSync();
+      } catch (_) {}
+    }
+    super.dispose();
+  }
+
+  Future<void> _init(bool useSaved) async {
+    setState(() {
+      loading = true;
+      failed = false;
+    });
+    try {
+      Directory('$baseDir/.scans').createSync(recursive: true);
+      final record = useSaved
+          ? (cropRecord(widget.path) ?? recoverableCropRecord(widget.path))
+          : null;
+      final saved = useSaved ? _readCropQuads(record?['quads']) : null;
+      if (useSaved) _pendingTurns = (record?['turns'] as int?) ?? 0;
+      var src = widget.path;
+      final previewId = '${identityHashCode(this)}_${++_previewSerial}';
+      if (_pendingTurns % 4 != 0) {
+        src = '$baseDir/.scans/rot_$previewId.jpg';
+        await fixImageAsync(widget.path, src, (_pendingTurns % 4) * 90);
+        _previewTemps.add(src);
+      }
+      final safe = baseName(src).replaceAll(RegExp(r'[^A-Za-z0-9_\-]'), '_');
+      final st = File(src).statSync();
+      final dst = '$baseDir/.scans/cp_${safe}_${st.size}_$previewId.jpg';
+      _previewTemps.add(dst);
+      final r = await prepCropAsync(
+        src,
+        dst,
+        saved ?? [List<double>.from(kFullQuad)],
+      );
+      if (!mounted) return;
+      final previewBytes = File(dst).readAsBytesSync();
+      await precacheImage(MemoryImage(previewBytes), context);
+      if (!mounted) return;
+      if (useSaved) {
+        final names = mergeOf(widget.path);
+        merged = [
+          for (final n in names)
+            for (final c in widget.cands)
+              if (baseName(c.path) == n) c.path,
+        ];
+        for (final p in merged) {
+          await _loadMb(p);
+        }
+      }
+      if (!mounted) return;
+      setState(() {
+        prev = dst;
+        _previewBytes = previewBytes;
+        _tapMode = saved == null;
+        _tapPoints.clear();
+        _tapLabels = [1, 2, 4, 3];
+        _tapError = '';
+        _cropTransform.value = Matrix4.identity();
+        iw = (r['w'] as int).toDouble();
+        ih = (r['h'] as int).toDouble();
+        qs = [
+          for (final q in (r['qs'] as List))
+            [for (final v in (q as List)) (v as num).toDouble()],
+        ];
+        sel = 0;
+        autoFound = r['auto'] == true;
+        conf = (r['conf'] as num?)?.toDouble() ?? 1.0;
+        loading = false;
+      });
+      _refreshPreview();
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        loading = false;
+        failed = true;
+        err = e.toString();
+      });
+    }
+  }
+
+  void _schedule() {
+    _t?.cancel();
+    _t = Timer(const Duration(milliseconds: 150), _refreshPreview);
+  }
+
+  Future<void> _refreshPreview() async {
+    final p = prev;
+    if (p == null || widget.inline)
+      return; // جوه المراجعة مفيش معاينة سفلية: مفيش داعي نحسبها
+    final qq = _sortQuads(qs);
+    final my = ++_seq;
+    setState(() => busy = true);
+    final b = await warpPreviewAsync(p, qq);
+    if (!mounted || my != _seq) return;
+    setState(() {
+      outs = b;
+      busy = false;
+    });
+  }
+
+  void _addBatch() {
+    if (qs.length >= 4) return;
+    _snap();
+    // باتش جديد صغير في نص الصورة، وإنت تسحب أركانه
+    setState(() {
+      qs.add(List<double>.from(kFullQuad));
+      sel = qs.length - 1;
+      _tapMode = true;
+      _tapPoints.clear();
+      _tapError = '';
+      _cropTransform.value = Matrix4.identity();
+    });
+    _schedule();
+  }
+
+  void _removeBatch() {
+    if (qs.length <= 1) return;
+    _snap();
+    setState(() {
+      qs.removeAt(sel);
+      sel = 0;
+      _tapMode = false;
+      _tapPoints.clear();
+      _tapError = '';
+      _tapLabels = [1, 2, 4, 3];
+      _cropTransform.value = Matrix4.identity();
+    });
+    _schedule();
+  }
+
+  // Draft rotation only. Cancel leaves source and its saved selection untouched.
+  Future<void> _rotate() async {
+    _pendingTurns = (_pendingTurns + 1) % 4;
+    await _init(false);
+  }
+
+  void _restartTap() {
+    _snap();
+    setState(() {
+      _tapMode = true;
+      _tapPoints.clear();
+      _tapError = '';
+      _cropTransform.value = Matrix4.identity();
+    });
+  }
+
+  void _fullTap() {
+    _snap();
+    setState(() {
+      qs[sel] = List<double>.from(kFullQuad);
+      _tapMode = false;
+      _tapPoints.clear();
+      _tapLabels = [1, 2, 4, 3];
+      _tapError = '';
+      _cropTransform.value = Matrix4.identity();
+    });
+    _schedule();
+  }
+
+  void _addTap(Offset p) {
+    if (_tapPoints.any((a) => (a - p).distance < .02)) {
+      setState(
+        () => _tapError = 'النقطة قريبة من نقطة موجودة. اختار زاوية تانية.',
+      );
+      return;
+    }
+    setState(() {
+      _tapPoints.add(p);
+      _tapError = '';
+    });
+    if (_tapPoints.length == 4) {
+      final q = orderManualCropPoints(_tapPoints);
+      if (q == null) {
+        setState(() {
+          _tapPoints.removeLast();
+          _tapError = 'النقطة الأخيرة مش بتكمل إطار صالح. جرّب الزاوية تاني.';
+        });
+        return;
+      }
+      _snap();
+      setState(() {
+        qs[sel] = q;
+        _tapLabels = [
+          for (var i = 0; i < 4; i++)
+            _tapPoints.indexWhere(
+                  (p) => (p - Offset(q[i * 2], q[i * 2 + 1])).distance < .00001,
+                ) +
+                1,
+        ];
+        _tapMode = false;
+        _cropTransform.value = Matrix4.identity();
+      });
+      _schedule();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final editor = LayoutBuilder(
+      builder: (c, box) {
+        final sc = math.min(
+          math.max(1.0, box.maxWidth - 36) / iw,
+          math.max(1.0, box.maxHeight - 36) / ih,
+        );
+        final dw = iw * sc, dh = ih * sc;
+        final ox = (box.maxWidth - dw) / 2, oy = (box.maxHeight - dh) / 2;
+        Offset pt(int b, int i) =>
+            Offset(ox + qs[b][2 * i] * dw, oy + qs[b][2 * i + 1] * dh);
+        return InteractiveViewer(
+          transformationController: _cropTransform,
+          minScale: 1,
+          maxScale: 5,
+          panEnabled: _tapMode,
+          scaleEnabled: _tapMode,
+          child: SizedBox(
+            width: box.maxWidth,
+            height: box.maxHeight,
+            child: GestureDetector(
+              key: const ValueKey('manual-crop-surface'),
+              behavior: HitTestBehavior.opaque,
+              onTapUp: _tapMode
+                  ? (d) {
+                      final x = (d.localPosition.dx - ox) / dw,
+                          y = (d.localPosition.dy - oy) / dh;
+                      if (x >= 0 && x <= 1 && y >= 0 && y <= 1)
+                        _addTap(Offset(x, y));
+                    }
+                  : null,
+              onPanStart: _tapMode
+                  ? null
+                  : (d) {
+                      _tapPoints.clear();
+                      _snap();
+                      var bestB = -1, bestI = -1;
+                      var bd = 60.0;
+                      for (var b = 0; b < qs.length; b++) {
+                        for (var i = 0; i < 4; i++) {
+                          final dd = (pt(b, i) - d.localPosition).distance;
+                          // لو دايرتين متقاربين نفضّل الباتش المختار
+                          if (dd < bd || (dd == bd && b == sel)) {
+                            bd = dd;
+                            bestB = b;
+                            bestI = i;
+                          }
+                        }
+                      }
+                      if (bestB < 0) {
+                        // مش على ركن: لو جوه إطار باتش نحرّكه كله
+                        for (final b in <int>[
+                          sel,
+                          for (var k = 0; k < qs.length; k++)
+                            if (k != sel) k,
+                        ]) {
+                          final xs = [for (var i = 0; i < 4; i++) pt(b, i).dx];
+                          final ys = [for (var i = 0; i < 4; i++) pt(b, i).dy];
+                          final lp = d.localPosition;
+                          if (lp.dx >= xs.reduce(math.min) &&
+                              lp.dx <= xs.reduce(math.max) &&
+                              lp.dy >= ys.reduce(math.min) &&
+                              lp.dy <= ys.reduce(math.max)) {
+                            drag = -2;
+                            setState(() => sel = b);
+                            return;
+                          }
+                        }
+                      }
+                      drag = bestI;
+                      if (bestB >= 0) setState(() => sel = bestB);
+                    },
+              onPanUpdate: _tapMode
+                  ? null
+                  : (d) {
+                      if (drag == -2) {
+                        final q = qs[sel];
+                        var dx = d.delta.dx / dw, dy = d.delta.dy / dh;
+                        for (var i = 0; i < 4; i++) {
+                          dx = dx < 0
+                              ? math.max(dx, -q[2 * i])
+                              : math.min(dx, 1.0 - q[2 * i]);
+                          dy = dy < 0
+                              ? math.max(dy, -q[2 * i + 1])
+                              : math.min(dy, 1.0 - q[2 * i + 1]);
+                        }
+                        setState(() {
+                          for (var i = 0; i < 4; i++) {
+                            q[2 * i] += dx;
+                            q[2 * i + 1] += dy;
+                          }
+                        });
+                        return;
+                      }
+                      if (drag < 0) return;
+                      setState(() {
+                        qs[sel][2 * drag] = _cd(
+                          (d.localPosition.dx - ox) / dw,
+                          0.0,
+                          1.0,
+                        );
+                        qs[sel][2 * drag + 1] = _cd(
+                          (d.localPosition.dy - oy) / dh,
+                          0.0,
+                          1.0,
+                        );
+                      });
+                    },
+              onPanEnd: _tapMode
+                  ? null
+                  : (_) {
+                      if (drag >= 0 || drag == -2) _schedule();
+                      drag = -1;
+                    },
+              child: Stack(
+                children: [
+                  Positioned(
+                    left: ox,
+                    top: oy,
+                    width: dw,
+                    height: dh,
+                    child: Image.memory(
+                      _previewBytes!,
+                      fit: BoxFit.fill,
+                      gaplessPlayback: true,
+                    ),
+                  ),
+                  Positioned.fill(
+                    child: CustomPaint(
+                      painter: _CropPainter(
+                        [
+                          for (var b = 0; b < qs.length; b++)
+                            [for (var i = 0; i < 4; i++) pt(b, i)],
+                        ],
+                        sel,
+                        hideSelected: _tapMode,
+                        labels: _tapLabels,
+                        colors: Theme.of(context).colorScheme,
+                        labelStyle: Theme.of(context).textTheme.labelLarge!
+                            .copyWith(
+                              color: Theme.of(context).colorScheme.onPrimary,
+                              fontSize: 14,
+                              fontWeight: FontWeight.bold,
+                            ),
+                      ),
+                    ),
+                  ),
+                  if (_tapMode)
+                    Positioned.fill(
+                      child: IgnorePointer(
+                        child: CustomPaint(
+                          painter: _TapPointsPainter(
+                            [
+                              for (final p in _tapPoints)
+                                Offset(ox + p.dx * dw, oy + p.dy * dh),
+                            ],
+                            Theme.of(context).textTheme.labelLarge!.copyWith(
+                              color: Theme.of(context).colorScheme.onPrimary,
+                              fontSize: 15,
+                              fontWeight: FontWeight.bold,
+                            ),
+                            Theme.of(context).colorScheme,
+                          ),
+                        ),
+                      ),
+                    ),
+                  // عدسة: بتكبّر المنطقة تحت صباعك وإنت بتسحب الركن (بتتحط في الجنب البعيد عن الصباع)
+                  if (drag >= 0)
+                    Builder(
+                      builder: (_) {
+                        const ls = 120.0, zoom = 3.0;
+                        final fp = pt(sel, drag);
+                        final left = fp.dx < box.maxWidth / 2
+                            ? box.maxWidth - ls - 8
+                            : 8.0;
+                        final top = fp.dy < box.maxHeight / 2
+                            ? box.maxHeight - ls - 8
+                            : 8.0;
+                        return Positioned(
+                          left: left,
+                          top: top,
+                          width: ls,
+                          height: ls,
+                          child: IgnorePointer(
+                            child: Container(
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                border: Border.all(
+                                  color: Theme.of(context).colorScheme.primary,
+                                  width: 3,
+                                ),
+                                color: Theme.of(context)
+                                    .colorScheme
+                                    .surfaceContainerHighest,
+                              ),
+                              child: ClipOval(
+                                child: Stack(
+                                  children: [
+                                    Positioned(
+                                      left: ls / 2 - (fp.dx - ox) * zoom,
+                                      top: ls / 2 - (fp.dy - oy) * zoom,
+                                      width: dw * zoom,
+                                      height: dh * zoom,
+                                      child: Image.memory(
+                                        _previewBytes!,
+                                        fit: BoxFit.fill,
+                                        gaplessPlayback: true,
+                                      ),
+                                    ),
+                                    Center(
+                                      child: Icon(
+                                        Icons.add,
+                                        color: Theme.of(context)
+                                            .colorScheme
+                                            .error,
+                                        size: 22,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+
+    return loading
+        ? const Center(child: CircularProgressIndicator())
+        : failed
+        ? Center(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Text(
+                'مقدرتش أفتح الصورة.\n$err',
+                textAlign: TextAlign.center,
+              ),
+            ),
+          )
+        : Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 6, 12, 2),
+                child: Text(
+                  _tapError.isNotEmpty
+                      ? _tapError
+                      : _tapMode
+                      ? 'اضغط على زوايا الباتش بأي ترتيب. ${_tapPoints.length} من 4. بإصبعين تقدر تكبّر وتحرك الصورة.'
+                      : 'اكتمل التحديد 4 من 4. اسحب الدواير للتظبيط، أو اختار تحديد جديد.',
+                  style: const TextStyle(fontSize: 12.5),
+                ),
+              ),
+              if (merged.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 0, 12, 4),
+                  child: Wrap(
+                    spacing: 6,
+                    children: [
+                      for (final p in merged)
+                        Chip(
+                          label: Text(
+                            '➕ ${_labelOf(p)}',
+                            style: const TextStyle(fontSize: 12),
+                          ),
+                          visualDensity: VisualDensity.compact,
+                          onDeleted: () => setState(() => merged.remove(p)),
+                        ),
+                    ],
+                  ),
+                ),
+              Expanded(flex: 7, child: editor),
+              if (!widget.inline) ...[
+                const Divider(height: 1),
+                Expanded(
+                  flex: 3,
+                  child: Container(
+                    color: Theme.of(context).colorScheme.surfaceContainerLow,
+                    width: double.infinity,
+                    child: Stack(
+                      children: [
+                        Positioned.fill(
+                          child: outs.isEmpty
+                              ? const Center(child: CircularProgressIndicator())
+                              : InteractiveViewer(
+                                  maxScale: 5,
+                                  child: Row(
+                                    children: [
+                                      for (final o in outs)
+                                        Expanded(
+                                          child: Padding(
+                                            padding: const EdgeInsets.all(2),
+                                            child: Image.memory(
+                                              o,
+                                              fit: BoxFit.contain,
+                                              gaplessPlayback: true,
+                                            ),
+                                          ),
+                                        ),
+                                      for (final p in merged)
+                                        for (final o
+                                            in mb[p] ?? const <Uint8List>[])
+                                          Expanded(
+                                            child: Padding(
+                                              padding: const EdgeInsets.all(2),
+                                              child: Image.memory(
+                                                o,
+                                                fit: BoxFit.contain,
+                                                gaplessPlayback: true,
+                                                cacheWidth: 900,
+                                              ),
+                                            ),
+                                          ),
+                                    ],
+                                  ),
+                                ),
+                        ),
+                        if (busy && outs.isNotEmpty)
+                          const Positioned(
+                            top: 6,
+                            right: 6,
+                            child: SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+              Padding(
+                padding: const EdgeInsets.fromLTRB(10, 8, 10, 10),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 4,
+                      alignment: WrapAlignment.center,
+                      children: [
+                        OutlinedButton.icon(
+                          onPressed: _rotate,
+                          icon: const Icon(Icons.rotate_right),
+                          label: const Text('تدوير'),
+                        ),
+                        OutlinedButton.icon(
+                          onPressed: qs.length < 4 ? _addBatch : null,
+                          icon: const Icon(Icons.add),
+                          label: const Text('إضافة باتش'),
+                        ),
+                        OutlinedButton.icon(
+                          onPressed: qs.length > 1 ? _removeBatch : null,
+                          icon: const Icon(Icons.delete_outline),
+                          label: Text('حذف باتش ${sel + 1}'),
+                        ),
+                        OutlinedButton.icon(
+                          onPressed: widget.cands.isEmpty ? null : _pickMerge,
+                          icon: const Icon(Icons.call_merge),
+                          label: const Text('ضم باتش من صورة تانية'),
+                        ),
+                        OutlinedButton.icon(
+                          onPressed: _tapPoints.isNotEmpty
+                              ? () => setState(() {
+                                  _tapMode = true;
+                                  _tapPoints.removeLast();
+                                  _tapError = '';
+                                  _cropTransform.value = Matrix4.identity();
+                                })
+                              : (_tapMode || _hist.isEmpty ? null : _undo),
+                          icon: const Icon(Icons.undo),
+                          label: Text(
+                            _tapPoints.isNotEmpty ? 'تراجع عن نقطة' : 'تراجع',
+                          ),
+                        ),
+                        OutlinedButton(
+                          onPressed: _restartTap,
+                          child: const Text('تحديد جديد'),
+                        ),
+                        OutlinedButton(
+                          onPressed: _fullTap,
+                          child: const Text('الصورة كلها'),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    Row(
+                      children: [
+                        OutlinedButton(
+                          onPressed: () => widget.onDone(null),
+                          child: const Text('إلغاء'),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: FilledButton(
+                            onPressed: _tapMode || err.isNotEmpty
+                                ? null
+                                : () => widget.onDone(
+                                    CropResult(_sortQuads(qs), [
+                                      for (final p in merged) baseName(p),
+                                    ], turns: _pendingTurns),
+                                  ),
+                            child: const Text('تطبيق على الـ PDF'),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          );
+  }
+}
+
+class _TapPointsPainter extends CustomPainter {
+  final List<Offset> points;
+  final TextStyle labelStyle;
+  final ColorScheme colors;
+  _TapPointsPainter(this.points, this.labelStyle, this.colors);
+  @override
+  void paint(Canvas c, Size size) {
+    for (var i = 0; i < points.length; i++) {
+      final p = points[i];
+      c.drawCircle(p, 15, Paint()..color = colors.primary);
+      c.drawCircle(
+        p,
+        15,
+        Paint()
+          ..color = colors.onPrimary
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2,
+      );
+      final t = TextPainter(
+        text: TextSpan(text: '${i + 1}', style: labelStyle),
+        textDirection: TextDirection.ltr,
+      )..layout();
+      t.paint(c, p - Offset(t.width / 2, t.height / 2));
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _TapPointsPainter old) => true;
+}
+
+class _CropPainter extends CustomPainter {
+  final List<List<Offset>> quads; // لكل باتش: tl, tr, bl, br
+  final int sel;
+  final bool hideSelected;
+  final List<int>? labels;
+  final TextStyle labelStyle;
+  final ColorScheme colors;
+  _CropPainter(
+    this.quads,
+    this.sel, {
+    this.hideSelected = false,
+    this.labels,
+    required this.colors,
+    required this.labelStyle,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    for (var b = 0; b < quads.length; b++) {
+      if (hideSelected && b == sel) continue;
+      final p = quads[b];
+      final col = b == sel ? colors.primary : colors.secondary;
+      final path = Path()
+        ..moveTo(p[0].dx, p[0].dy)
+        ..lineTo(p[1].dx, p[1].dy)
+        ..lineTo(p[3].dx, p[3].dy)
+        ..lineTo(p[2].dx, p[2].dy)
+        ..close();
+      canvas.drawPath(path, Paint()..color = col.withOpacity(0.13));
+      canvas.drawPath(
+        path,
+        Paint()
+          ..color = col
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = b == sel ? 2.5 : 1.8,
+      );
+      for (final o in p) {
+        canvas.drawCircle(o, 14, Paint()..color = colors.primary);
+        canvas.drawCircle(
+          o,
+          14,
+          Paint()
+            ..color = colors.onPrimary
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 2.5,
+        );
+        final i = p.indexOf(o), n = (labels ?? const [1, 2, 4, 3])[i];
+        final text = TextPainter(
+          text: TextSpan(text: '$n', style: labelStyle),
+          textDirection: TextDirection.ltr,
+        )..layout();
+        text.paint(canvas, o - Offset(text.width / 2, text.height / 2));
+      }
+      if (quads.length > 1) {
+        final c = Offset(
+          (p[0].dx + p[1].dx + p[2].dx + p[3].dx) / 4,
+          (p[0].dy + p[1].dy + p[2].dy + p[3].dy) / 4,
+        );
+        final tp = TextPainter(
+          text: TextSpan(
+            text: '${b + 1}',
+            style: TextStyle(
+              color: col,
+              fontSize: 28,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+          textDirection: TextDirection.ltr,
+        )..layout();
+        tp.paint(canvas, c - Offset(tp.width / 2, tp.height / 2));
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _CropPainter old) => true;
+}
+
 class ReviewPage extends StatefulWidget {
   final List<ReceiptItem> items;
   final List<ReceiptItem>? allItems; // كل الإيصالات (لحساب رقم الباتش الإضافي)
-  final bool single; // فتحناها من القلم لإيصال واحد
-  const ReviewPage({super.key, required this.items, this.allItems, this.single = false});
+  final bool single; // فتحناها من القلم: الحفظ بيقفل الشاشة (والسحب يمين/شمال بيتنقل بين الباتشات)
+  final int initialIndex;
+  const ReviewPage({
+    super.key,
+    required this.items,
+    this.allItems,
+    this.single = false,
+    this.initialIndex = 0,
+  });
 
   @override
   State<ReviewPage> createState() => _ReviewPageState();
@@ -7928,12 +14590,141 @@ class _ReviewPageState extends State<ReviewPage> {
   final done = <ReceiptItem>{};
   late TextEditingController amt;
   int? order;
+  late PageController _pc;
+  final ValueNotifier<bool> _zoomed = ValueNotifier<bool>(false);
+  // الباتشات بعد القص اليدوي (لكل صورة): بتتعرض في المراجعة بدل الصورة الأصلية، وبتتحدّث أول ما تحفظ القص
+  final Map<String, List<String>> _cropPages = <String, List<String>>{};
+  bool showOrig = false;
+  bool _manualBusy = false;
+  final Map<String, String> _pdfChoiceNotes = {};
 
+  final Map<String, Map<String, dynamic>> _drafts = {};
   ReceiptItem get item => widget.items[idx];
+  void _stash() {
+    _drafts[item.path] = {'amount': amt.text, 'order': order};
+  }
+
+  Future<void> _leave() async {
+    if (_manualBusy) return;
+    _stash();
+    final dirtyItems = widget.items.where((x) {
+      final d = _drafts[x.path];
+      return d != null &&
+          (d['amount'] != (x.amount > 0 ? x.amount.toStringAsFixed(2) : '') ||
+              d['order'] != x.orderNum);
+    }).toList();
+    if (dirtyItems.isNotEmpty) {
+      final choice = await showDialog<int>(
+        context: context,
+        builder: (c) => AlertDialog(
+          title: const Text('تحفظ التعديل؟'),
+          content: const Text('المبلغ أو الماكينة اتغيروا. احفظ قبل الرجوع.'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(c, 0),
+              child: const Text('إلغاء الرجوع'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(c, 1),
+              child: const Text('تجاهل التعديل'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(c, 2),
+              child: const Text('حفظ ورجوع'),
+            ),
+          ],
+        ),
+      );
+      if (!mounted || choice == null || choice == 0) return;
+      if (choice == 2) {
+        for (final x in dirtyItems) {
+          final d = _drafts[x.path]!;
+          final value = double.tryParse(
+            (d['amount'] as String).replaceAll(',', '.'),
+          );
+          if (value == null || value <= 0) {
+            final at = widget.items.indexOf(x);
+            go(at);
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(content: Text('كمّل المبلغ الصحيح قبل الحفظ')),
+            );
+            return;
+          }
+        }
+        final old = idx;
+        for (final x in dirtyItems) {
+          idx = widget.items.indexOf(x);
+          load();
+          save(next: false, close: false);
+        }
+        idx = old;
+        load();
+      }
+    }
+    if (!mounted) return;
+    Navigator.pop(context, changed);
+  }
+
+  Future<void> _useOriginal() async {
+    if (_manualBusy) return;
+    if (!saveCrop(item.path, null, original: true, mergeNames: <String>[])) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('تعذّر حفظ اختيار الأصل. الاختيار السابق ما اتغيّرش.'),
+        ),
+      );
+      return;
+    }
+    saveMerge(item.path, <String>[]);
+
+    _cropPages.remove(item.path);
+    changed = true;
+    showOrig = false;
+    await _loadCropView(item.path);
+  }
+
+  Future<void> _loadCropView(String p) async {
+    final selected = pdfImageSelection(p);
+    final pages = List<String>.from(selected.pages);
+    final issues = <String>[if (selected.issue != null) selected.issue!];
+    for (final n in mergeOf(p)) {
+      ReceiptItem? found;
+      for (final x in (widget.allItems ?? widget.items)) {
+        if (baseName(x.path) == n) {
+          found = x;
+          break;
+        }
+      }
+      if (found == null) {
+        issues.add('صورة مضمومة مش موجودة: $n');
+        continue;
+      }
+      final other = pdfImageSelection(found.path);
+      if (other.needsChoice) {
+        issues.add('$n: ${other.issue}');
+      } else {
+        pages.addAll(other.pages);
+      }
+    }
+    if (!mounted) return;
+    setState(() {
+      if (issues.isEmpty) {
+        _cropPages[p] = pages;
+        _pdfChoiceNotes.remove(p);
+      } else {
+        _cropPages.remove(p);
+        _pdfChoiceNotes[p] = issues.join('\n');
+      }
+      if (item.path == p) showOrig = false;
+      rev++;
+    });
+  }
 
   @override
   void initState() {
     super.initState();
+    idx = widget.initialIndex.clamp(0, widget.items.length - 1).toInt();
+    _pc = PageController(initialPage: idx);
     amt = TextEditingController();
     load();
   }
@@ -7941,28 +14732,45 @@ class _ReviewPageState extends State<ReviewPage> {
   @override
   void dispose() {
     amt.dispose();
+    _pc.dispose();
+    _zoomed.dispose();
     super.dispose();
   }
 
   void load() {
     amt.text = item.amount > 0 ? item.amount.toStringAsFixed(2) : '';
     order = item.orderNum;
+    final draft = _drafts[item.path];
+    if (draft != null) {
+      amt.text = draft['amount'] as String;
+      order = draft['order'] as int?;
+    }
+    if (!_cropPages.containsKey(item.path)) _loadCropView(item.path);
   }
 
   void go(int i) {
     if (i < 0 || i >= widget.items.length) return;
-    setState(() {
-      idx = i;
-      load();
-    });
+    if (_pc.hasClients) {
+      // onPageChanged بيحدّث idx والنموذج
+      _pc.animateToPage(
+        i,
+        duration: const Duration(milliseconds: 220),
+        curve: Curves.easeOut,
+      );
+    } else {
+      setState(() {
+        idx = i;
+        load();
+      });
+    }
   }
 
-  void save({bool next = true}) {
+  void save({bool next = true, bool close = true}) {
+    if (_manualBusy) return;
     final v = double.tryParse(amt.text.replaceAll(',', '.'));
     if (v == null || v <= 0) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('اكتب مبلغ صحيح.')),
-      );
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('اكتب مبلغ صحيح.')));
       return;
     }
     final it = item;
@@ -7982,10 +14790,12 @@ class _ReviewPageState extends State<ReviewPage> {
       it.unitName = terminals[it.tid]!.unitName;
     }
     saveFix(it);
+    amt.text = it.amount.toStringAsFixed(2);
     changed = true;
+    _drafts.remove(it.path);
     done.add(it);
-    if (widget.single) {
-      Navigator.pop(context, true);
+    if (widget.single && close) {
+      _leave();
     } else if (next && idx < widget.items.length - 1) {
       go(idx + 1);
     } else {
@@ -8007,6 +14817,7 @@ class _ReviewPageState extends State<ReviewPage> {
     it.ign = 'drop';
     saveFix(it);
     changed = true;
+    _drafts.remove(it.path);
     done.add(it);
     if (widget.single) {
       Navigator.pop(context, true);
@@ -8025,6 +14836,7 @@ class _ReviewPageState extends State<ReviewPage> {
     it.dateOdd = false;
     saveFix(it);
     changed = true;
+    _drafts.remove(it.path);
     done.add(it);
     if (widget.single) {
       Navigator.pop(context, true);
@@ -8048,6 +14860,7 @@ class _ReviewPageState extends State<ReviewPage> {
       saveFix(it);
     }
     changed = true;
+    _drafts.remove(it.path);
     done.add(it);
     if (widget.single) {
       Navigator.pop(context, true);
@@ -8058,48 +14871,520 @@ class _ReviewPageState extends State<ReviewPage> {
     }
   }
 
-  Future<void> rotate() async {
+  // قص يدوي: بيفتح محرّر القص جوه نفس الشاشة (من غير ما يفتح صفحة تانية)
+  bool cropMode = false;
+  List<MergeCand> cropCands = <MergeCand>[];
+  int _cropSigBefore = 0;
+
+  int _sigOf(String p) {
     try {
-      await fixImageAsync(item.path, item.path, 90);
+      final st = File(p).statSync();
+      return st.size ^ st.modified.millisecondsSinceEpoch;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  Future<void> _restoreSavedManual() async {
+    if (_manualBusy) return;
+    final p = item.path, pages = recoverableManualPages(p);
+    if (pages.isEmpty) return;
+    final source = sourceIdentity(p), modified = File(p).statSync().modified;
+    final yes = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('استرجاع السكنر المحفوظ'),
+        content: SizedBox(
+          width: 340,
+          height: 420,
+          child: Column(
+            children: [
+              const Text(
+                'دي النتيجة المحفوظة، مش سكنر جديد. راجعها قبل استخدامها لنفس الباتش.',
+              ),
+              const SizedBox(height: 8),
+              Expanded(
+                child: PageView.builder(
+                  itemCount: pages.length,
+                  itemBuilder: (c, i) => Column(
+                    children: [
+                      Text('صورة ${i + 1} من ${pages.length}'),
+                      Expanded(
+                        child: InteractiveViewer(
+                          maxScale: 6,
+                          child: Image.file(
+                            File(pages[i]),
+                            fit: BoxFit.contain,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(c, false),
+            child: const Text('إلغاء'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(c, true),
+            child: const Text('استخدام النتيجة المحفوظة'),
+          ),
+        ],
+      ),
+    );
+    if (yes != true || !mounted) return;
+    if (sourceIdentity(p) != source ||
+        File(p).statSync().modified != modified ||
+        !restoreSavedManualSelection(p)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('الصورة أو النتيجة اتغيّرت. راجع الاختيار من جديد.'),
+        ),
+      );
+      return;
+    }
+    changed = true;
+    await _loadCropView(p);
+    if (mounted) setState(() => rev++);
+  }
+
+  void cropBatch() {
+    if (_manualBusy) return;
+    final me = item;
+    final cands = <MapEntry<int, MergeCand>>[];
+    for (final x in (widget.allItems ?? widget.items)) {
+      if (identical(x, me) ||
+          x.path == me.path ||
+          x.skip ||
+          !File(x.path).existsSync())
+        continue;
+      final lab = x.orderNum != null
+          ? machineLabel(x.orderNum, x.unitName)
+          : (x.unitName ?? '؟');
+      final rank = (me.orderNum != null && x.orderNum == me.orderNum)
+          ? 0
+          : 1; // نفس الماكينة الأول
+      cands.add(
+        MapEntry(
+          rank * 1000 + (x.orderNum ?? 999),
+          MergeCand(
+            x.path,
+            lab,
+            x.amount > 0
+                ? '${x.amount.toStringAsFixed(2)} ج.م'
+                : 'مبلغ غير مقروء',
+          ),
+        ),
+      );
+    }
+    cands.sort((a, b) => a.key.compareTo(b.key));
+    _cropSigBefore = _sigOf(me.path);
+    setState(() {
+      cropCands = [for (final e in cands) e.value];
+      cropMode = true;
+    });
+  }
+
+  Future<void> _finishCrop(CropResult? r) async {
+    if (r?.quads != null && r!.quads!.any((q) => !safeCropQuad(q, 1, 1))) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'حدود القص متقاطعة أو غير صالحة. ظبط الأركان أو استخدم الأصل كامل.',
+          ),
+        ),
+      );
+      return;
+    }
+    final p = item.path;
+    // الـ PageView اتشال وقت القص: نعمل controller جديد على الباتش الحالي
+    _pc.dispose();
+    _pc = PageController(initialPage: idx);
+    final rotated = _sigOf(p) != _cropSigBefore;
+    if (rotated) {
+      await FileImage(File(p)).evict();
+      imageCache.clear();
+      changed = true;
+    }
+    if (!mounted) return;
+    setState(() {
+      cropMode = false;
+      if (rotated) rev++;
+    });
+    if (r == null) {
+      await _loadCropView(p);
+      return;
+    }
+    if (r.clear) {
+      if (!saveCrop(p, null, original: true, mergeNames: <String>[])) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('تعذّر حفظ اختيار الصورة المستلمة.')),
+        );
+        return;
+      }
+      saveMerge(p, null);
+      changed = true;
+      await _loadCropView(p);
+      if (mounted)
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'اتمسح الاختيار اليدوي والضم. الـ PDF هيستخدم الصورة المستلمة من غير سكنر.',
+            ),
+          ),
+        );
+      return;
+    }
+    if (r.quads == null) return;
+    setState(() => _manualBusy = true);
+    var created = <String>[];
+    var saved = false;
+    try {
+      final source = sourceIdentity(p);
+      final modified = File(p).statSync().modified.microsecondsSinceEpoch;
+      created = await scanReceiptAsync(
+        p,
+        manual: r.quads,
+        userRequested: true,
+        turns: r.turns,
+      );
+      if (!mounted ||
+          sourceIdentity(p) != source ||
+          File(p).statSync().modified.microsecondsSinceEpoch != modified) {
+        throw StateError('الصورة اتغيّرت أو المراجعة اتقفلت قبل الحفظ.');
+      }
+      if (!saveCrop(
+        p,
+        r.quads,
+        pages: created,
+        mergeNames: r.merged,
+        turns: r.turns,
+      )) {
+        throw StateError('تعذّر حفظ نتيجة السكنر. الاختيار السابق لسه محفوظ.');
+      }
+      saved = true;
+      saveMerge(p, r.merged);
+      changed = true;
+      await _loadCropView(p);
+      if (mounted)
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'اتحفظت نتيجة السكنر اليدوي (${created.length} صورة). الـ PDF هيستخدمها زي ما هي من غير سكنر تاني.',
+            ),
+          ),
+        );
+    } catch (e) {
+      if (!saved)
+        for (final f in created) {
+          try {
+            File(f).deleteSync();
+          } catch (_) {}
+        }
+      if (mounted)
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('السكنر اليدوي ما اتحفظش: $e')));
+    } finally {
+      if (mounted) setState(() => _manualBusy = false);
+    }
+  }
+
+  Future<void> rotate() async {
+    if (_manualBusy) return;
+    try {
+      final merged = mergeOf(item.path);
+      if (!await fixImageAsync(item.path, item.path, 90)) {
+        throw StateError('التدوير ما اكتملش.');
+      }
+      if (!saveCrop(item.path, null, original: true, mergeNames: merged)) {
+        throw StateError(
+          'الصورة اتدوّرت لكن تعذّر حفظ اختيارها للـ PDF. راجع الاختيار.',
+        );
+      }
+      _cropPages.remove(item.path);
       await FileImage(File(item.path)).evict();
       imageCache.clear();
       changed = true;
       setState(() => rev++);
+      await _loadCropView(item.path);
     } catch (_) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('مقدرتش أدوّر الصورة.')),
-      );
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('مقدرتش أدوّر الصورة.')));
     }
   }
 
+  // ملخص المشاكل في أول الشاشة: اللي ملهوش بلوك قرار تحته، أو "مفيش مشاكل"
+  Widget _problemsBox(ReceiptItem it) {
+    final bad = <String>[];
+    if (it.reprintSummary) {
+      bad.add(
+        _l(
+          context,
+          '🚨 الإيصال REPRINT أو SUMMARY (ممكن يكون مكرر)',
+          '🚨 Receipt is REPRINT or SUMMARY (may be a duplicate)',
+        ),
+      );
+    } else if (it.missingBatchClosed && !it.ignoredDoc) {
+      bad.add(
+        _l(
+          context,
+          '⚠️ مش مكتوب BATCH CLOSED SUCCESSFULLY - اتأكد منه',
+          '⚠️ BATCH CLOSED SUCCESSFULLY is missing - verify',
+        ),
+      );
+    }
+    if (!it.userExcluded && !it.ignoredDoc) {
+      if (it.amount <= 0) {
+        bad.add(_l(context, '⚠️ المبلغ غير مقروء', '⚠️ Amount not readable'));
+      } else if (!it.ok) {
+        bad.add(
+          _l(
+            context,
+            '⚠️ المبلغ المقروء محتاج تأكيد',
+            '⚠️ Read amount needs confirmation',
+          ),
+        );
+      }
+      if (it.row == null)
+        bad.add(_l(context, '⚠️ الوحدة غير معروفة', '⚠️ Unit unknown'));
+    }
+    final good = !it.needsReview && bad.isEmpty;
+    final lines = <Widget>[
+      for (final b in bad)
+        Text(
+          b,
+          style: TextStyle(color: _tintFg(context, kReviewTone), fontSize: 13),
+        ),
+      if (good)
+        Text(
+          _l(context, '✅ مفيش مشاكل', '✅ No problems'),
+          style: TextStyle(color: _tintFg(context, Colors.green), fontSize: 13),
+        ),
+    ];
+    if (lines.isEmpty) return const SizedBox.shrink();
+    final tone = good
+        ? Colors.green
+        : kReviewTone;
+    return Container(
+      margin: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.all(8),
+      decoration: BoxDecoration(
+        color: _tintBg(context, tone, soft: true),
+        border: Border.all(color: _tintBorder(context, tone)),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          for (var k = 0; k < lines.length; k++)
+            Padding(
+              padding: EdgeInsets.only(top: k == 0 ? 0 : 3),
+              child: lines[k],
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _reviewValue(String label, String value) => Container(
+    padding: const EdgeInsets.all(10),
+    decoration: BoxDecoration(
+      color: Theme.of(context).colorScheme.surfaceContainerHighest,
+      borderRadius: BorderRadius.circular(16),
+    ),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(label, style: const TextStyle(fontSize: 12)),
+        const SizedBox(height: 8),
+        FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Text(
+            value,
+            style: const TextStyle(fontSize: 23, fontWeight: FontWeight.bold),
+          ),
+        ),
+        const SizedBox(height: 4),
+        const SizedBox.shrink(),
+      ],
+    ),
+  );
+
   @override
   Widget build(BuildContext context) {
+    return _buildReview(context);
+  }
+
+  Widget _buildReview(BuildContext context) {
     AppSettings.of(context);
     final it = item;
     final image = Container(
-      color: Colors.black12,
-      child: Stack(
-        children: [
-          Positioned.fill(
-            child: ZoomableImage(key: ValueKey('${it.path}#$rev'), path: it.path),
+      key: const ValueKey('pos2-review-image'),
+      color: Theme.of(context).colorScheme.surfaceContainerLow,
+      child: ValueListenableBuilder<bool>(
+        valueListenable: _zoomed,
+        builder: (c, z, _) => PageView.builder(
+          controller: _pc,
+          physics: z || _manualBusy
+              ? const NeverScrollableScrollPhysics()
+              : const PageScrollPhysics(),
+          itemCount: widget.items.length,
+          onPageChanged: (i) {
+            _zoomed.value = false;
+            setState(() {
+              _stash();
+              idx = i;
+              load();
+            });
+          },
+          itemBuilder: (c, i) => ZoomableImage(
+            key: ValueKey(
+              '${widget.items[i].path}#${i == idx ? rev : 0}#${showOrig ? 'o' : 'c'}',
+            ),
+            path: widget.items[i].path,
+            paths: showOrig ? null : _cropPages[widget.items[i].path],
+            onZoom: (zz) {
+              if (i == idx) _zoomed.value = zz;
+            },
           ),
-          Positioned(
-            top: 4,
-            left: 4,
-            child: IconButton.filledTonal(
-              tooltip: tr('ملء الشاشة'),
-              icon: const Icon(Icons.fullscreen),
-              onPressed: () => Navigator.push(
-                context,
-                MaterialPageRoute(
-                  builder: (_) => ReceiptZoomPage(
-                    path: it.path,
-                    title: 'ماكينة ${it.orderNum ?? '؟'} - ${it.unitName ?? ''}',
-                  ),
+        ),
+      ),
+    );
+    final chosen = pdfImageSelection(it.path);
+    final choiceNote = _pdfChoiceNotes[it.path];
+    final imageTools = Container(
+      key: const ValueKey('pos2-image-tools'),
+      margin: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        border: Border.all(color: Theme.of(context).colorScheme.outline),
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            choiceNote != null
+                ? 'الـ PDF مستني اختيار الصورة'
+                : chosen.manual
+                ? 'مصدر الـ PDF: نتيجة سكنر يدوي محفوظة'
+                : 'مصدر الـ PDF: الصورة المستلمة كما هي',
+            style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+          ),
+          const SizedBox(height: 5),
+          const Text(
+            'المراجعة والـ PDF مش بيشغّلوا السكنر لوحدهم. استخدم الزر اليدوي.',
+            style: TextStyle(fontSize: 12),
+          ),
+          if (choiceNote != null)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 7),
+              child: Text(
+                choiceNote,
+                style: TextStyle(
+                  color: Theme.of(context).colorScheme.error,
+                  fontSize: 12,
                 ),
               ),
             ),
+          if (choiceNote != null &&
+              recoverableManualPages(it.path).isNotEmpty) ...[
+            const SizedBox(height: 8),
+            OutlinedButton.icon(
+              onPressed: _manualBusy ? null : _restoreSavedManual,
+              icon: const Icon(Icons.restore),
+              label: const Text('استرجاع السكنر المحفوظ'),
+            ),
+          ],
+          if (_manualBusy) ...[
+            const SizedBox(height: 8),
+            const LinearProgressIndicator(),
+            const Text(
+              'جاري حفظ نتيجة السكنر اليدوي...',
+              style: TextStyle(fontSize: 12),
+            ),
+          ],
+          const SizedBox(height: 8),
+          LayoutBuilder(
+            builder: (context, box) {
+              final width = (box.maxWidth - 6) / 2;
+              final style = ButtonStyle(
+                padding: const WidgetStatePropertyAll(
+                  EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+                ),
+                minimumSize: const WidgetStatePropertyAll(Size(0, 44)),
+                textStyle: WidgetStatePropertyAll(
+                  Theme.of(context).textTheme.labelLarge!
+                      .copyWith(fontSize: 12),
+                ),
+              );
+              return Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  SizedBox(
+                    width: width,
+                    child: FilledButton.tonalIcon(
+                      style: style,
+                      onPressed: _manualBusy ? null : cropBatch,
+                      icon: const Icon(Icons.crop, size: 16),
+                      label: const Text('سكنر يدوي'),
+                    ),
+                  ),
+                  SizedBox(
+                    width: width,
+                    child: OutlinedButton(
+                      style: style,
+                      onPressed: _manualBusy ? null : _useOriginal,
+                      child: const Text('الصورة المستلمة'),
+                    ),
+                  ),
+                  SizedBox(
+                    width: width,
+                    child: OutlinedButton(
+                      style: style,
+                      onPressed: _manualBusy
+                          ? null
+                          : () => setState(() => showOrig = false),
+                      child: const Text('معاينة PDF'),
+                    ),
+                  ),
+                  SizedBox(
+                    width: width,
+                    child: OutlinedButton.icon(
+                      style: style,
+                      icon: const Icon(Icons.fullscreen, size: 16),
+                      label: const Text('تكبير الصورة'),
+                      onPressed: _manualBusy
+                          ? null
+                          : () => Navigator.push(
+                              context,
+                              MaterialPageRoute(
+                                builder: (_) => ReceiptZoomPage(
+                                  path:
+                                      (!showOrig &&
+                                          (_cropPages[it.path]?.length ?? 0) ==
+                                              1)
+                                      ? _cropPages[it.path]!.first
+                                      : it.path,
+                                  title: it.orderNum != null
+                                      ? machineLabel(it.orderNum, it.unitName)
+                                      : (it.unitName ?? '؟'),
+                                ),
+                              ),
+                            ),
+                    ),
+                  ),
+                ],
+              );
+            },
           ),
         ],
       ),
@@ -8110,13 +15395,137 @@ class _ReviewPageState extends State<ReviewPage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          imageTools,
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            decoration: BoxDecoration(
+              color: Theme.of(context).colorScheme.surfaceContainer,
+              border: Border.all(color: Theme.of(context).colorScheme.outline),
+              borderRadius: BorderRadius.circular(14),
+            ),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                Expanded(
+                  flex: 4,
+                  child: TextField(
+                    controller: amt,
+                    keyboardType: const TextInputType.numberWithOptions(
+                      decimal: true,
+                    ),
+                    decoration: InputDecoration(
+                      labelText: tr('المبلغ الإجمالي'),
+                      isDense: true,
+                      border: InputBorder.none,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Container(
+                  width: 1,
+                  height: 48,
+                  color: Theme.of(context).colorScheme.outlineVariant,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  flex: 5,
+                  child: DropdownButtonFormField<int>(
+                    value: order,
+                    isExpanded: true,
+                    decoration: const InputDecoration(
+                      labelText: 'الماكينة',
+                      isDense: true,
+                      border: InputBorder.none,
+                    ),
+                    hint: const Text('اختار الماكينة'),
+                    selectedItemBuilder: (c) => [
+                      for (var i = 1; i <= machineCount; i++)
+                        if (numToTid[i] != null)
+                        Align(
+                          alignment: AlignmentDirectional.centerStart,
+                          child: Text(
+                            'ماكينة $i · ${rowNames[terminals[numToTid[i]]!.excelRow]}',
+                          ),
+                        ),
+                    ],
+                    items: [
+                      for (var i = 1; i <= machineCount; i++)
+                        if (numToTid[i] != null)
+                        DropdownMenuItem(
+                          value: i,
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'ماكينة $i - ${rowNames[terminals[numToTid[i]]!.excelRow]}${terminals[numToTid[i]]!.spare ? ' (احتياطي)' : ''}',
+                              ),
+                              Text(
+                                'TID: ${numToTid[i]}  •  MID: ${(machineByTid(numToTid[i]!)?.merchant ?? '').isEmpty ? '—' : machineByTid(numToTid[i]!)!.merchant}',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  color: Theme.of(context)
+                                      .colorScheme
+                                      .onSurfaceVariant,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                    ],
+                    onChanged: (v) => setState(() => order = v),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 6),
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            spacing: 14,
+            children: [
+              Text(
+                'قراءة الباتش: ${it.amount > 0 ? it.amount.toStringAsFixed(2) : 'غير مقروء'}',
+                style: const TextStyle(fontSize: 11),
+              ),
+            ],
+          ),
+          _problemsBox(it),
+          if (cropNeedsReview(it.path))
+            const Padding(
+              padding: EdgeInsets.only(bottom: 8),
+              child: Text(
+                'اختيار قديم محتاج مراجعة. اختار الصورة المستلمة أو احفظ سكنر يدوي قبل تجهيز الـ PDF.',
+                style: TextStyle(color: Colors.orange),
+              ),
+            ),
+          if (cropOf(it.path) != null ||
+              mergeOf(it.path).isNotEmpty ||
+              mergedInto(it.path) != null)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Text(
+                [
+                  if (pdfImageSelection(it.path).manual &&
+                      !pdfImageSelection(it.path).needsChoice)
+                    '✂️ نتيجة سكنر يدوي محفوظة للـ PDF',
+                  if (mergeOf(it.path).isNotEmpty)
+                    '➕ فيه ${mergeOf(it.path).length} باتش مضموم جنبه في نفس صفحة الـ PDF',
+                  if (mergedInto(it.path) != null) '➕ الباتش ده مضموم لصفحة صورة تانية في الـ PDF (مش بيطلع صفحة لوحده)',
+                ].join('\n'),
+                style: TextStyle(
+                  color: _tintFg(context, Colors.blue),
+                  fontSize: 13,
+                ),
+              ),
+            ),
           if (it.dupSuspect || it.userExcluded)
             Container(
               margin: const EdgeInsets.only(bottom: 8),
               padding: const EdgeInsets.all(8),
               decoration: BoxDecoration(
-                color: _tintBg(context, Colors.orange, soft: true),
-                border: Border.all(color: _tintBorder(context, Colors.orange)),
+                color: _tintBg(context, kReviewTone, soft: true),
+                border: Border.all(color: _tintBorder(context, kReviewTone)),
                 borderRadius: BorderRadius.circular(8),
               ),
               child: Column(
@@ -8126,8 +15535,11 @@ class _ReviewPageState extends State<ReviewPage> {
                     it.userExcluded
                         ? '🚫 الإيصال ده مستبعد (مكرر).'
                         : '⚠️ مشكوك إنه مكرر: نفس الماكينة ${it.orderNum ?? ''} ونفس المبلغ. '
-                            'مش محسوب في الإجمالي لحد ما تقرر. زوّم على الباتش وقارن.',
-                    style: TextStyle(color: _tintFg(context, Colors.orange), fontSize: 13),
+                              'مش محسوب في الإجمالي لحد ما تقرر. زوّم على الباتش وقارن.',
+                    style: TextStyle(
+                      color: _tintFg(context, kReviewTone),
+                      fontSize: 13,
+                    ),
                   ),
                   const SizedBox(height: 6),
                   Row(
@@ -8135,8 +15547,11 @@ class _ReviewPageState extends State<ReviewPage> {
                       Expanded(
                         child: FilledButton(
                           onPressed: () => resolveDup(true),
-                          child: const Text('مش مكرر - احتسبه باتش إضافي',
-                              textAlign: TextAlign.center, style: TextStyle(fontSize: 12)),
+                          child: const Text(
+                            'مش مكرر - احتسبه باتش إضافي',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(fontSize: 12),
+                          ),
                         ),
                       ),
                       if (!it.userExcluded) ...[
@@ -8144,8 +15559,11 @@ class _ReviewPageState extends State<ReviewPage> {
                         Expanded(
                           child: OutlinedButton(
                             onPressed: () => resolveDup(false),
-                            child: const Text('مكرر - استبعده',
-                                textAlign: TextAlign.center, style: TextStyle(fontSize: 12)),
+                            child: const Text(
+                              'مكرر - استبعده',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(fontSize: 12),
+                            ),
                           ),
                         ),
                       ],
@@ -8159,8 +15577,8 @@ class _ReviewPageState extends State<ReviewPage> {
               margin: const EdgeInsets.only(bottom: 8),
               padding: const EdgeInsets.all(8),
               decoration: BoxDecoration(
-                color: _tintBg(context, Colors.orange, soft: true),
-                border: Border.all(color: _tintBorder(context, Colors.orange)),
+                color: _tintBg(context, kReviewTone, soft: true),
+                border: Border.all(color: _tintBorder(context, kReviewTone)),
                 borderRadius: BorderRadius.circular(8),
               ),
               child: Column(
@@ -8169,7 +15587,10 @@ class _ReviewPageState extends State<ReviewPage> {
                   Text(
                     '📄 التطبيق اتجاهل الصورة دي لأن شكلها إيصال دفع أو مستند مش باتش. '
                     'زوّم وشوف: لو باتش حقيقي ادخله وكمّل المبلغ والماكينة.',
-                    style: TextStyle(color: _tintFg(context, Colors.orange), fontSize: 13),
+                    style: TextStyle(
+                      color: _tintFg(context, kReviewTone),
+                      fontSize: 13,
+                    ),
                   ),
                   const SizedBox(height: 6),
                   Row(
@@ -8177,16 +15598,22 @@ class _ReviewPageState extends State<ReviewPage> {
                       Expanded(
                         child: FilledButton(
                           onPressed: () => resolveIgnored(true),
-                          child: const Text('ده باتش - ادخله',
-                              textAlign: TextAlign.center, style: TextStyle(fontSize: 12)),
+                          child: const Text(
+                            'ده باتش - ادخله',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(fontSize: 12),
+                          ),
                         ),
                       ),
                       const SizedBox(width: 6),
                       Expanded(
                         child: OutlinedButton(
                           onPressed: () => resolveIgnored(false),
-                          child: const Text('مش باتش - تجاهله',
-                              textAlign: TextAlign.center, style: TextStyle(fontSize: 12)),
+                          child: const Text(
+                            'مش باتش - تجاهله',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(fontSize: 12),
+                          ),
                         ),
                       ),
                     ],
@@ -8199,8 +15626,8 @@ class _ReviewPageState extends State<ReviewPage> {
               margin: const EdgeInsets.only(bottom: 8),
               padding: const EdgeInsets.all(8),
               decoration: BoxDecoration(
-                color: _tintBg(context, Colors.orange, soft: true),
-                border: Border.all(color: _tintBorder(context, Colors.orange)),
+                color: _tintBg(context, kReviewTone, soft: true),
+                border: Border.all(color: _tintBorder(context, kReviewTone)),
                 borderRadius: BorderRadius.circular(8),
               ),
               child: Column(
@@ -8208,7 +15635,10 @@ class _ReviewPageState extends State<ReviewPage> {
                 children: [
                   Text(
                     '📅 تاريخ الإيصال ${it.date} بينما أغلب الإيصالات ${it.dateMain}.',
-                    style: TextStyle(color: _tintFg(context, Colors.orange), fontSize: 13),
+                    style: TextStyle(
+                      color: _tintFg(context, kReviewTone),
+                      fontSize: 13,
+                    ),
                   ),
                   const SizedBox(height: 6),
                   Row(
@@ -8216,16 +15646,22 @@ class _ReviewPageState extends State<ReviewPage> {
                       Expanded(
                         child: FilledButton(
                           onPressed: () => resolveDate(true),
-                          child: Text('خليه بتاريخ ${it.dateMain}',
-                              textAlign: TextAlign.center, style: const TextStyle(fontSize: 12)),
+                          child: Text(
+                            'خليه بتاريخ ${it.dateMain}',
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(fontSize: 12),
+                          ),
                         ),
                       ),
                       const SizedBox(width: 6),
                       Expanded(
                         child: OutlinedButton(
                           onPressed: () => resolveDate(false),
-                          child: const Text('التاريخ صح - سيبه',
-                              textAlign: TextAlign.center, style: TextStyle(fontSize: 12)),
+                          child: const Text(
+                            'التاريخ صح - سيبه',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(fontSize: 12),
+                          ),
                         ),
                       ),
                     ],
@@ -8233,61 +15669,87 @@ class _ReviewPageState extends State<ReviewPage> {
                 ],
               ),
             ),
-          if (it.weakId && !it.ignoredDoc && !it.dupSuspect && !it.userExcluded && it.row != null)
+          if (it.weakId &&
+              !it.ignoredDoc &&
+              !it.dupSuspect &&
+              !it.userExcluded &&
+              it.row != null)
             Padding(
               padding: const EdgeInsets.only(bottom: 8),
               child: Text(
                 it.how == 'auto-number' || it.how == 'conflict'
                     ? '❓ رقم الماكينة اتحدد تلقائياً (${it.orderNum}) - اتأكد منه واضغط حفظ.'
                     : '❓ الوحدة اتحددت بالاسم/الميرشانت فقط - اتأكد من الماكينة واضغط حفظ.',
-                style: TextStyle(color: _tintFg(context, Colors.orange), fontSize: 13),
+                style: TextStyle(
+                  color: _tintFg(context, kReviewTone),
+                  fontSize: 13,
+                ),
               ),
             ),
           if (it.unusual != null)
             Padding(
               padding: const EdgeInsets.only(bottom: 8),
-              child: Text('⚠️ ${it.unusual}  (لو المبلغ صح اضغط حفظ)',
-                  style: TextStyle(color: _tintFg(context, Colors.orange), fontSize: 13)),
+              child: Text(
+                '⚠️ ${it.unusual}  (لو المبلغ صح اضغط حفظ)',
+                style: TextStyle(
+                  color: _tintFg(context, kReviewTone),
+                  fontSize: 13,
+                ),
+              ),
             ),
-          Text(
-            'المقروء: ${it.amount > 0 ? it.amount.toStringAsFixed(2) : 'غير مقروء'} ج.م'
-            '${it.batches.length > 1 ? '  (= ${it.batches.map((b) => b.toStringAsFixed(2)).join(' + ')})' : ''}',
-            style: const TextStyle(fontWeight: FontWeight.bold),
-          ),
+          if (it.batches.length > 1)
+            Text(
+              'مجموع الباتشات: ${it.batches.map((b) => b.toStringAsFixed(2)).join(' + ')}',
+            ),
+          if (it.multiNote != null)
+            Text(
+              '🧾 ${it.multiNote}',
+              style: TextStyle(color: _tintFg(context, kReviewTone)),
+            ),
           if (it.alt != null)
             Padding(
               padding: const EdgeInsets.only(top: 4),
               child: Row(
                 children: [
                   Expanded(
-                    child: Text('⚠️ القراءة التانية: ${it.alt!.toStringAsFixed(2)}',
-                        style: TextStyle(color: _tintFg(context, Colors.orange))),
+                    child: Text(
+                      '⚠️ القراءة التانية: ${it.alt!.toStringAsFixed(2)}',
+                      style: TextStyle(color: _tintFg(context, kReviewTone)),
+                    ),
                   ),
                   TextButton(
-                    onPressed: () => setState(() => amt.text = it.alt!.toStringAsFixed(2)),
+                    onPressed: () =>
+                        setState(() => amt.text = it.alt!.toStringAsFixed(2)),
                     child: const Text('استخدمها'),
                   ),
                 ],
               ),
             ),
-          if ((it.alt != null || !it.ok || it.amount <= 0 || it.unusual != null) &&
-              it.cands.where((v) => (v - it.amount).abs() >= 0.005).isNotEmpty)
+          if (it.cands.where((v) => (v - it.amount).abs() >= 0.005).isNotEmpty)
             Padding(
               padding: const EdgeInsets.only(top: 6),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text('مبالغ لقيتها في الإيصال (اضغط على الصح):',
-                      style: TextStyle(fontSize: 12, color: Theme.of(context).colorScheme.onSurfaceVariant)),
+                  Text(
+                    'مبالغ لقيتها في الإيصال (اضغط على الصح):',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    ),
+                  ),
                   const SizedBox(height: 4),
                   Wrap(
                     spacing: 6,
                     runSpacing: 4,
                     children: [
-                      for (final v in it.cands.where((v) => (v - it.amount).abs() >= 0.005))
+                      for (final v in it.cands.where(
+                        (v) => (v - it.amount).abs() >= 0.005,
+                      ))
                         ActionChip(
                           label: Text(v.toStringAsFixed(2)),
-                          onPressed: () => setState(() => amt.text = v.toStringAsFixed(2)),
+                          onPressed: () =>
+                              setState(() => amt.text = v.toStringAsFixed(2)),
                         ),
                     ],
                   ),
@@ -8295,45 +15757,7 @@ class _ReviewPageState extends State<ReviewPage> {
               ),
             ),
           const SizedBox(height: 8),
-          TextField(
-            controller: amt,
-            keyboardType: const TextInputType.numberWithOptions(decimal: true),
-            decoration: InputDecoration(
-              labelText: tr('المبلغ الإجمالي'),
-              border: const OutlineInputBorder(),
-            ),
-          ),
           const SizedBox(height: 8),
-          DropdownButtonFormField<int>(
-            value: order,
-            isExpanded: true,
-            hint: const Text('اختر الماكينة'),
-            items: [
-              for (final i in machineNums())
-                DropdownMenuItem(
-                  value: i,
-                  child: Text(machineLabel(i)),
-                ),
-            ],
-            onChanged: (v) => setState(() => order = v),
-          ),
-          const SizedBox(height: 8),
-          Row(
-            children: [
-              OutlinedButton.icon(
-                onPressed: rotate,
-                icon: const Icon(Icons.rotate_right),
-                label: const Text('تدوير'),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: FilledButton(
-                  onPressed: () => save(),
-                  child: Text(idx < widget.items.length - 1 ? 'حفظ والتالي' : 'حفظ'),
-                ),
-              ),
-            ],
-          ),
         ],
       ),
     );
@@ -8341,54 +15765,150 @@ class _ReviewPageState extends State<ReviewPage> {
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: (didPop, _) {
-        if (!didPop) Navigator.pop(context, changed);
+        if (didPop) return;
+        if (cropMode) {
+          _finishCrop(null);
+        } else {
+          _leave();
+        }
       },
       child: Scaffold(
+        bottomNavigationBar: cropMode
+            ? null
+            : SafeArea(
+                top: false,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 8, 12, 10),
+                  child: Row(
+                    children: [
+                      OutlinedButton.icon(
+                        onPressed: _manualBusy ? null : rotate,
+                        icon: const Icon(Icons.rotate_right),
+                        label: const Text('تدوير'),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: FilledButton(
+                          onPressed: _manualBusy ? null : () => save(),
+                          child: Text(
+                            !widget.single && idx < widget.items.length - 1
+                                ? 'حفظ والتالي'
+                                : 'حفظ',
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
         appBar: AppBar(
-          title: Text('مراجعة ${idx + 1} / ${widget.items.length}'
-              '${done.contains(it) ? '  ✓' : ''}'),
+          title: Text(
+            cropMode
+                ? 'قص الباتش'
+                : 'مراجعة الباتش ${idx + 1} / ${widget.items.length}',
+            style: const TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
+          ),
           leading: IconButton(
             icon: const Icon(Icons.arrow_back),
-            onPressed: () => Navigator.pop(context, changed),
+            onPressed: () => cropMode ? _finishCrop(null) : _leave(),
           ),
-          actions: [
-            IconButton(
-              icon: const Icon(Icons.navigate_before),
-              tooltip: tr('السابق'),
-              onPressed: idx > 0 ? () => go(idx - 1) : null,
-            ),
-            IconButton(
-              icon: const Icon(Icons.navigate_next),
-              tooltip: tr('التالي'),
-              onPressed: idx < widget.items.length - 1 ? () => go(idx + 1) : null,
-            ),
-          ],
+          actions: cropMode
+              ? [
+                  TextButton(
+                    onPressed: () => _finishCrop(
+                      const CropResult(null, <String>[], clear: true),
+                    ),
+                    child: const Text('مسح القص اليدوي'),
+                  ),
+                ]
+              : [
+                  IconButton(
+                    icon: const Icon(Icons.navigate_before),
+                    tooltip: tr('السابق'),
+                    onPressed: !_manualBusy && idx > 0
+                        ? () => go(idx - 1)
+                        : null,
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.navigate_next),
+                    tooltip: tr('التالي'),
+                    onPressed: !_manualBusy && idx < widget.items.length - 1
+                        ? () => go(idx + 1)
+                        : null,
+                  ),
+                ],
         ),
         body: SafeArea(
-          child: LayoutBuilder(
-            builder: (context, c) {
-              if (c.maxWidth > 600) {
-                return Row(
+          child: cropMode
+              ? CropEditor(
+                  key: ValueKey('crop${it.path}'),
+                  path: it.path,
+                  cands: cropCands,
+                  inline: true,
+                  onDone: _finishCrop,
+                )
+              : Column(
                   children: [
-                    Expanded(flex: 3, child: image),
-                    Expanded(flex: 2, child: form),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(12, 6, 12, 4),
+                      child: Row(
+                        children: [
+                          Text(
+                            '١ الصورة والقص',
+                            style: TextStyle(
+                              color: Theme.of(context).colorScheme.primary,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                          const Spacer(),
+                          const Text(
+                            '٢ المبلغ والماكينة',
+                            style: TextStyle(fontSize: 12),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Expanded(
+                      child: LayoutBuilder(
+                        builder: (context, c) {
+                          if (c.maxWidth > 600) {
+                            return Row(
+                              children: [
+                                Expanded(flex: 3, child: image),
+                                Expanded(flex: 2, child: form),
+                              ],
+                            );
+                          }
+                          return Column(
+                            children: [
+                              Expanded(
+                                flex: 6,
+                                child: Padding(
+                                  padding: const EdgeInsets.fromLTRB(
+                                    12,
+                                    6,
+                                    12,
+                                    0,
+                                  ),
+                                  child: ClipRRect(
+                                    borderRadius: BorderRadius.circular(18),
+                                    child: image,
+                                  ),
+                                ),
+                              ),
+                              Expanded(flex: 5, child: form),
+                            ],
+                          );
+                        },
+                      ),
+                    ),
                   ],
-                );
-              }
-              return Column(
-                children: [
-                  Expanded(flex: 5, child: image),
-                  Expanded(flex: 3, child: form),
-                ],
-              );
-            },
-          ),
+                ),
         ),
       ),
     );
   }
 }
-
 
 // ───────────────────── ملفات الماكينات (PDF لكل ماكينة) ─────────────────────
 String? loadPdfDir() => _readCfg()['pdfDir'] as String?;
@@ -8399,7 +15919,9 @@ List<Directory> findWhatsAppDocDirs() {
   for (final d in findWhatsAppImageDirs()) {
     final p = d.path;
     if (p.endsWith('WhatsApp Images')) {
-      final dd = Directory('${p.substring(0, p.length - 'WhatsApp Images'.length)}WhatsApp Documents');
+      final dd = Directory(
+        '${p.substring(0, p.length - 'WhatsApp Images'.length)}WhatsApp Documents',
+      );
       for (final sub in ['', '/Sent', '/Private']) {
         final x = Directory('${dd.path}$sub');
         if (x.existsSync() && !out.any((o) => o.path == x.path)) out.add(x);
@@ -8409,28 +15931,32 @@ List<Directory> findWhatsAppDocDirs() {
   return out;
 }
 
-Set<String> loadDoneM() {
-  final l = _readCfg()['doneM'];
-  return l is List ? l.map((e) => e.toString()).toSet() : <String>{};
-}
-
-void saveDoneM(Set<String> s) {
-  final m = _readCfg();
-  final l = s.toList();
-  m['doneM'] = l.length > 500 ? l.sublist(l.length - 500) : l;
-  _writeCfg(m);
-}
-
 void savePdfDir(String? f) {
   final m = _readCfg();
   m['pdfDir'] = f;
   _writeCfg(m);
 }
 
-// الاسم الجديد: "1.أبيس.1.يوم.4.11" (وحدة فيها أكتر من ماكينة) أو "17.مديرية.الأمن.يوم.4.11"
+// اسم الماكينة للعرض: "<الوحدة> 1" / "<الوحدة> 2" (من غير كلمة ماكينة). الوحدة اللي فيها ماكينة واحدة بس بتظهر باسمها
+String machineLabel(int? orderNum, [String? unitName]) {
+  if (orderNum == null) return unitName ?? '؟';
+  final tid = numToTid[orderNum];
+  final info = tid != null ? terminals[tid] : null;
+  if (info == null) return unitName ?? '$orderNum';
+  final same =
+      terminals.values.where((t) => t.excelRow == info.excelRow).toList()
+        ..sort((a, b) => a.orderNum.compareTo(b.orderNum));
+  final unit = info.unitName.trim();
+  if (same.length <= 1) return unit;
+  final k = same.indexWhere((t) => t.orderNum == info.orderNum) + 1;
+  return '$unit $k';
+}
+
+// الاسم الجديد: "1.<الوحدة>.1.يوم.4.11" (وحدة فيها أكتر من ماكينة) أو "17.<الوحدة>.يوم.4.11"
 String machineNewName(TerminalInfo info, String day, String month) {
-  final same = terminals.values.where((t) => t.excelRow == info.excelRow).toList()
-    ..sort((a, b) => a.orderNum.compareTo(b.orderNum));
+  final same =
+      terminals.values.where((t) => t.excelRow == info.excelRow).toList()
+        ..sort((a, b) => a.orderNum.compareTo(b.orderNum));
   final unit = info.unitName.trim().replaceAll(RegExp(r'\s+'), '.');
   final k = same.indexWhere((t) => t.orderNum == info.orderNum) + 1;
   return [
@@ -8446,7 +15972,9 @@ String machineNewName(TerminalInfo info, String day, String month) {
 // ───────── عدّ إيصالات الدفع: كل إيصال دفع ليه سطر RRN (12 رقم، بيبدأ بـ 63) ─────────
 // بنقرا الصفحة على شرائح رأسية ضيقة (القراءة أدق من الصفحة كلها)، وبنجمع "نقاط ارتكاز"
 // (سطر RRN) لكل إيصال. إيصالات الإقفال والملخص ما فيهاش RRN فمبتتعدّش.
-final RegExp _dateRe = RegExp(r'(20\d{2})[^\d\n]{1,3}(\d{2})[^\d\n]{1,3}(\d{2})');
+final RegExp _dateRe = RegExp(
+  r'(20\d{2})[^\d\n]{1,3}(\d{2})[^\d\n]{1,3}(\d{2})',
+);
 
 String? _dayKey(String text) {
   for (final m in _dateRe.allMatches(text)) {
@@ -8458,7 +15986,11 @@ String? _dayKey(String text) {
 
 // null = مفيش RRN في السطر | 12 رقم = RRN كامل | 'P' = RRN مقروء ناقص
 String? _anchorOf(String t) {
-  final m = RegExp(r'R{1,2}N\W{0,3}((?:\d\s?){9,12})', caseSensitive: false).firstMatch(t) ??
+  final m =
+      RegExp(
+        r'R{1,2}N\W{0,3}((?:\d\s?){9,12})',
+        caseSensitive: false,
+      ).firstMatch(t) ??
       RegExp(r'(?<!\d)(63(?:\d\s?){7,10})(?!\d)').firstMatch(t);
   if (m == null) return null;
   final d = m.group(1)!.replaceAll(RegExp(r'\s'), '');
@@ -8479,13 +16011,16 @@ List<int> _makeStrips(String src, String prefix) {
   final sw = w * 0.40; // 40% من العرض
   final step = (w - sw) / (n - 1); // مسافة التحرك
   final out = <int>[w, h];
-  
+
   for (var i = 0; i < n; i++) {
     final x0 = (i * step).round();
     final x1 = math.min(w, (x0 + sw).round());
     var c = img.copyCrop(im, x: x0, y: 0, width: x1 - x0, height: h);
-    c = img.copyResize(c,
-        width: (c.width * _stripScale).round(), interpolation: img.Interpolation.linear);
+    c = img.copyResize(
+      c,
+      width: (c.width * _stripScale).round(),
+      interpolation: img.Interpolation.linear,
+    );
     File('${prefix}_$i.jpg').writeAsBytesSync(img.encodeJpg(c, quality: 90));
     out.add(x0);
   }
@@ -8506,7 +16041,8 @@ class MCollector {
   final StringBuffer text = StringBuffer();
   double pageH = 3000;
   int curPage = 0; // رقم صفحة الـ PDF الحالية (بيتحدد في العد السريع بس)
-  bool trackDups = false; // كشف الإيصال المكرر شغال في العد السريع بس (قراءة واحدة لكل صفحة)
+  bool trackDups =
+      false; // كشف الإيصال المكرر شغال في العد السريع بس (قراءة واحدة لكل صفحة)
 
   void add(Anchor n) {
     n.pg = curPage > 0 ? curPage : pages.length;
@@ -8535,10 +16071,14 @@ class MCollector {
           firstPg[a.rrn!] = a.pg;
         } else if (trackDups) {
           // نفس رقم الإيصال (RRN) ظهر تاني: للمعرفة بس، مش بيتخصم من العدد
-          r.dups.putIfAbsent(a.rrn!, () => <int>[firstPg[a.rrn!] ?? 0]).add(a.pg);
+          r.dups
+              .putIfAbsent(a.rrn!, () => <int>[firstPg[a.rrn!] ?? 0])
+              .add(a.pg);
         }
         if (!seen.contains(a.rrn!)) {
-          final nn = a.rrn!.length > 6 ? int.tryParse(a.rrn!.substring(6)) : null;
+          final nn = a.rrn!.length > 6
+              ? int.tryParse(a.rrn!.substring(6))
+              : null;
           if (nn != null) numPg[nn] = a.pg;
         }
         if (seen.add(a.rrn!)) {
@@ -8556,9 +16096,9 @@ class MCollector {
     }
     final all = text.toString();
     r.nonPayment = RegExp(
-            r'GRAND\s*TOTAL|TOTAL\s*NET\s*AMOUNT|BATCH\s*CLOS|SUMMARY|REPRINT|DUPLICATE|SUCCESSF',
-            caseSensitive: false)
-        .hasMatch(all);
+      r'GRAND\s*TOTAL|TOTAL\s*NET\s*AMOUNT|BATCH\s*CLOS|SUMMARY|REPRINT|DUPLICATE|SUCCESSF',
+      caseSensitive: false,
+    ).hasMatch(all);
 
     // الماكينة: أكتر Terminal ID متكرر
     final tc = <String, int>{};
@@ -8579,12 +16119,15 @@ class MCollector {
       }
     }
     if (days.isNotEmpty) {
-      final best = days.entries.reduce((a, b) => a.value >= b.value ? a : b).key;
+      final best = days.entries
+          .reduce((a, b) => a.value >= b.value ? a : b)
+          .key;
       final p = best.split('.');
       r.day = p[0];
       r.month = p[1];
       r.rrnDay.forEach((rrn, d) {
-        if (d != null && d != best) r.otherDay.add('إيصال ${rrn.substring(6)} بتاريخ $d');
+        if (d != null && d != best)
+          r.otherDay.add('إيصال ${rrn.substring(6)} بتاريخ $d');
       });
       for (final d in partialDays) {
         if (d != best) r.otherDay.add('إيصال (رقمه مش واضح) بتاريخ $d');
@@ -8592,7 +16135,8 @@ class MCollector {
     }
 
     // تسلسل أرقام الإيصالات (آخر 6 أرقام من الـ RRN): أكبر مجموعة متتالية
-    final nums = r.rrnDay.keys.map((k) => int.parse(k.substring(6))).toList()..sort();
+    final nums = r.rrnDay.keys.map((k) => int.parse(k.substring(6))).toList()
+      ..sort();
     if (nums.length >= 2) {
       var bestStart = 0, bestLen = 1, start = 0;
       for (var i = 1; i <= nums.length; i++) {
@@ -8617,7 +16161,8 @@ class MCollector {
             prev--;
           }
           final pg = numPg[prev];
-          if (pg != null && pg > 0) r.seqMissingByPage.putIfAbsent(pg, () => <int>[]).add(n);
+          if (pg != null && pg > 0)
+            r.seqMissingByPage.putIfAbsent(pg, () => <int>[]).add(n);
         }
       }
     }
@@ -8627,8 +16172,10 @@ class MCollector {
 
 class MScan {
   int full = 0, partial = 0;
-  final Map<String, List<int>> dups = {}; // RRN -> الصفحات اللي ظهر فيها (أول مرة + التكرارات)
-  final Map<int, List<int>> seqMissingByPage = {}; // رقم الصفحة -> أرقام إيصالات ناقصة غالباً في الصفحة دي
+  final Map<String, List<int>> dups =
+      {}; // RRN -> الصفحات اللي ظهر فيها (أول مرة + التكرارات)
+  final Map<int, List<int>> seqMissingByPage =
+      {}; // رقم الصفحة -> أرقام إيصالات ناقصة غالباً في الصفحة دي
   final Map<String, String?> rrnDay = {};
   bool nonPayment = false;
   String? tid, day, month;
@@ -8639,10 +16186,14 @@ class MScan {
   int get count => full + partial;
   int? get rangeLen => seqMin == null ? null : seqMax! - seqMin! + 1;
   bool get agree => rangeLen == null || count == rangeLen;
-  String get rangeText =>
-      seqMin == null ? '' : ' • التسلسل ${seqMin.toString().padLeft(6, '0')}-${seqMax.toString().padLeft(6, '0')} ($rangeLen)';
+  String get rangeText => seqMin == null
+      ? ''
+      : ' • التسلسل ${seqMin.toString().padLeft(6, '0')}-${seqMax.toString().padLeft(6, '0')} ($rangeLen)';
   String get seqNote {
-    final miss = seqMissing.take(10).map((n) => n.toString().padLeft(6, '0')).join(' - ');
+    final miss = seqMissing
+        .take(10)
+        .map((n) => n.toString().padLeft(6, '0'))
+        .join(' - ');
     return 'العدد $count بس التسلسل $rangeLen'
         '${seqMissing.isNotEmpty ? '\nأرقام مش لاقيها: [ $miss ]${seqMissing.length > 10 ? ' ...' : ''}' : ''}'
         '\n(ممكن إيصالات ناقصة أو مش اتقرت، راجع الملف)';
@@ -8671,8 +16222,15 @@ void _collect(RecognizedText res, double x0, double scale, MCollector col) {
       }
       if (best != null) day = _dayKey(best.text);
     }
-    col.add(Anchor(a == 'P' ? null : a, day, x0 + l.left / scale, x0 + l.right / scale,
-        l.cy / scale));
+    col.add(
+      Anchor(
+        a == 'P' ? null : a,
+        day,
+        x0 + l.left / scale,
+        x0 + l.right / scale,
+        l.cy / scale,
+      ),
+    );
   }
 }
 
@@ -8680,7 +16238,11 @@ void _collect(RecognizedText res, double x0, double scale, MCollector col) {
 int _tmStrips = 0, _tmOcr = 0; // تشخيص: مجموع الوقت (ms) لعمل الشرائح وللـ OCR
 
 Future<void> ocrPageStrips(
-    TextRecognizer rec, String pngPath, String prefix, MCollector col) async {
+  TextRecognizer rec,
+  String pngPath,
+  String prefix,
+  MCollector col,
+) async {
   final sw = Stopwatch()..start();
   // تقطيع الشرائح (Dart صرف وبطيء) بيشتغل في isolate بالتوازي مع OCR الصفحة الكاملة
   final stripsF = Isolate.run(() => _makeStrips(pngPath, prefix))
@@ -8731,18 +16293,15 @@ void saveMOut(String? f) {
   _writeCfg(m);
 }
 
-// عدد الإيصالات الإلكترونية من صورة السيستم لكل ماكينة (رقم الماكينة -> العدد). مقياس بس
-Map<int, int> sysTxnByNum = <int, int>{};
-Map<int, int> batchTxnByNum = <int, int>{}; // رقم الماكينة -> عدد الباتش فقط (من غير السيستم)
-Map<int, double> batchAmtByNum = <int, double>{}; // رقم الماكينة -> إجمالي مبلغ الباتش (من إيصال الإقفال، لو مؤكد)
-Map<int, double> sysAmtByNum = <int, double>{}; // رقم الماكينة -> إجمالي مبلغ السيستم (أحدث صورة A2R Operations Console)
-
-// لو عدد الـ PDF = عدد السيستم (إلكترونية): ملاحظة التسلسل (RRN) متتحسبش مراجعة. ده القرار الوحيد اللي السيستم بيحسمه
-bool _sysCntMatch(MResult r) {
-  final n = r.orderNum;
-  if (n == null || r.count < 0) return false;
-  return sysTxnByNum[n] == r.count;
-}
+Map<int, int> batchTxnByNum =
+    <int, int>{}; // رقم الماكينة -> عدد الباتش
+Map<int, double> batchAmtByNum =
+    <
+      int,
+      double
+    >{}; // رقم الماكينة -> إجمالي مبلغ الباتش (من إيصال الإقفال، لو مؤكد)
+Map<int, int> machCountByNum =
+    <int, int>{}; // رقم الماكينة -> عدد إيصالات الدفع
 
 // الفرق (في عدد الإيصالات) الأقل من الرقم ده = تحذير بس، مش مراجعة. لملفات إيصالات الدفع فقط
 const int kSoftGap = 6;
@@ -8761,57 +16320,64 @@ class MResult {
   final List<String> cntNotes = [];
   List<String> altTids = []; // مرشحين تانيين للماكينة (مش بيتحفظوا)
   Map<String, double> votes = {};
-  Map<int, int> pageCounts = {}; // رقم الصفحة -> عدد الإيصالات فيها (من العد السريع)
+  Map<int, int> pageCounts =
+      {}; // رقم الصفحة -> عدد الإيصالات فيها (من العد السريع)
   Set<int> pageWarn = {}; // صفحات طرق العد اختلفت فيها
-  Map<int, String> pageNote = {}; // رقم الصفحة -> شرح (اتصحّحت / رقم ناقص / تعارض)
+  Map<int, String> pageNote =
+      {}; // رقم الصفحة -> شرح (اتصحّحت / رقم ناقص / تعارض)
   double amtSum = 0; // مجموع المبالغ المقروءة من الإيصالات
   int amtRead = 0; // عدد الإيصالات اللي مبلغها اتقرا بوضوح
   String? tidUsed, dayUsed, monthUsed;
   bool idOk = true;
   bool cntOk = true;
-  int verdict = 0; // 0 = لسه ما اتراجعش، 1 = صح (يفضل مع ملفات اليوم)، -1 = غلط (مستبعد)
+  int verdict =
+      0; // 0 = لسه ما اتراجعش، 1 = صح (يفضل مع ملفات اليوم)، -1 = غلط (مستبعد)
   final TextEditingController ctl = TextEditingController();
   MResult(this.pdfName);
 
   bool get excluded => verdict < 0;
   bool get pending => count < 0 && !excluded;
-  bool seqBad = false; // العدد مختلف عن تسلسل الـ RRN بـ kSoftGap إيصالات أو أكتر
-  bool get ok => verdict != 0 || (idOk && cntOk && (!seqBad || _sysCntMatch(this)));
+  bool seqBad =
+      false; // العدد مختلف عن تسلسل الـ RRN بـ kSoftGap إيصالات أو أكتر
+  bool get ok =>
+      verdict != 0 || (idOk && cntOk && !seqBad);
   // فرق بسيط (أقل من kSoftGap إيصالات، ناقص أو زيادة): الملف سليم ومش بيدخل المراجعة، بس عليه علامة تحذير ⚠️
   bool get softWarn {
     if (excluded || pending || verdict != 0 || !ok) return false;
-    final sl = _statsOf(this).seqLen;
+    final sl = _seqLenReliable(this);
     final g = sl == null ? null : count - sl;
     final d = _batchDiff(this);
-    return (g != null && g != 0 && g.abs() < kSoftGap) || (d != null && d != 0 && d.abs() < kSoftGap);
+    return (g != null && g != 0 && g.abs() < kSoftGap) ||
+        (d != null && d != 0 && d.abs() < kSoftGap);
   }
+
   String get key => '$pdfName:$size';
   List<String> get notes => [...idNotes, ...cntNotes];
 
   Map<String, dynamic> toJson() => {
-        'pdfName': pdfName,
-        'srcPath': srcPath,
-        'size': size,
-        'openPath': openPath,
-        'orderNum': orderNum,
-        'tidUsed': tidUsed,
-        'newName': newName,
-        'count': count,
-        'tries': tries,
-        'detail': detail,
-        'idNotes': idNotes,
-        'cntNotes': cntNotes,
-        'idOk': idOk,
-        'cntOk': cntOk,
-        'seqBad': seqBad,
-        'verdict': verdict,
-        'exp': ctl.text,
-        'pageCounts': pageCounts.map((k, v) => MapEntry('$k', v)),
-        'pageWarn': pageWarn.toList(),
-        'pageNote': pageNote.map((k, v) => MapEntry('$k', v)),
-        'amtSum': amtSum,
-        'amtRead': amtRead,
-      };
+    'pdfName': pdfName,
+    'srcPath': srcPath,
+    'size': size,
+    'openPath': openPath,
+    'orderNum': orderNum,
+    'tidUsed': tidUsed,
+    'newName': newName,
+    'count': count,
+    'tries': tries,
+    'detail': detail,
+    'idNotes': idNotes,
+    'cntNotes': cntNotes,
+    'idOk': idOk,
+    'cntOk': cntOk,
+    'seqBad': seqBad,
+    'verdict': verdict,
+    'exp': ctl.text,
+    'pageCounts': pageCounts.map((k, v) => MapEntry('$k', v)),
+    'pageWarn': pageWarn.toList(),
+    'pageNote': pageNote.map((k, v) => MapEntry('$k', v)),
+    'amtSum': amtSum,
+    'amtRead': amtRead,
+  };
 
   static MResult fromJson(Map<String, dynamic> j) {
     final r = MResult((j['pdfName'] ?? '').toString());
@@ -8824,8 +16390,12 @@ class MResult {
     r.count = (j['count'] as num?)?.toInt() ?? -1;
     r.tries = (j['tries'] as num?)?.toInt() ?? 0;
     r.detail = (j['detail'] ?? '').toString();
-    r.idNotes.addAll(((j['idNotes'] as List?) ?? const []).map((e) => e.toString()));
-    r.cntNotes.addAll(((j['cntNotes'] as List?) ?? const []).map((e) => e.toString()));
+    r.idNotes.addAll(
+      ((j['idNotes'] as List?) ?? const []).map((e) => e.toString()),
+    );
+    r.cntNotes.addAll(
+      ((j['cntNotes'] as List?) ?? const []).map((e) => e.toString()),
+    );
     r.idOk = j['idOk'] != false;
     r.cntOk = j['cntOk'] != false;
     r.seqBad = j['seqBad'] == true;
@@ -8932,152 +16502,177 @@ List<MapEntry<String, double>> _rankVotes(Map<String, double> votes) {
 
 int _cmpM(MResult a, MResult b) {
   final c = (a.orderNum ?? 99).compareTo(b.orderNum ?? 99);
-  return c != 0 ? c : (a.newName ?? a.pdfName).compareTo(b.newName ?? b.pdfName);
+  return c != 0
+      ? c
+      : (a.newName ?? a.pdfName).compareTo(b.newName ?? b.pdfName);
 }
 
 // ───────────────────── تقرير إيصالات الدفع ─────────────────────
-String _l(BuildContext c, String ar, String en) => AppSettings.of(c).isAr ? ar : en;
+String _l(BuildContext c, String ar, String en) =>
+    AppSettings.of(c).isAr ? ar : en;
 
 class _NoteKind {
   final String key;
   final int sev; // 2 = لازم تراجع، 1 = انتبه، 0 = معلومة
   final IconData icon;
   final String titleAr, titleEn, whyAr, whyEn, fixAr, fixEn;
-  const _NoteKind(this.key, this.sev, this.icon, this.titleAr, this.titleEn, this.whyAr, this.whyEn,
-      this.fixAr, this.fixEn);
+  const _NoteKind(
+    this.key,
+    this.sev,
+    this.icon,
+    this.titleAr,
+    this.titleEn,
+    this.whyAr,
+    this.whyEn,
+    this.fixAr,
+    this.fixEn,
+  );
 }
 
 const List<_NoteKind> _kNoteKinds = [
   _NoteKind(
-      'seq',
-      2,
-      Icons.format_list_numbered,
-      'العدد مش مطابق لتسلسل الإيصالات',
-      'Count does not match the receipt sequence',
-      'أرقام الإيصالات (RRN) متتالية، فالعدد المتوقع هو من أول رقم لآخر رقم. العدد اللي اتعدّ مختلف عنه، يعني غالباً فيه إيصال ناقص في الملف أو التطبيق ما قراش إيصال.',
-      'Receipt numbers (RRN) are consecutive, so the expected count is first-to-last number. The counted number differs, so a receipt is probably missing from the file or was not read.',
-      'افتح الملف وراجع الأرقام اللي مش لاقيها (مكتوبة تحت)، وسجّل العدد الصح في خانة "الصح" لو اتأكدت.',
-      'Open the file and check the missing numbers listed below, then enter the right count in the "Correct" field if you are sure.'),
+    'seq',
+    2,
+    Icons.format_list_numbered,
+    'العدد مش مطابق لتسلسل الإيصالات',
+    'Count does not match the receipt sequence',
+    'أرقام الإيصالات (RRN) متتالية، فالعدد المتوقع هو من أول رقم لآخر رقم. العدد اللي اتعدّ مختلف عنه، يعني غالباً فيه إيصال ناقص في الملف أو التطبيق ما قراش إيصال.',
+    'Receipt numbers (RRN) are consecutive, so the expected count is first-to-last number. The counted number differs, so a receipt is probably missing from the file or was not read.',
+    'افتح الملف وراجع الأرقام اللي مش لاقيها (مكتوبة تحت)، وسجّل العدد الصح في خانة "الصح" لو اتأكدت.',
+    'Open the file and check the missing numbers listed below, then enter the right count in the "Correct" field if you are sure.',
+  ),
   _NoteKind(
-      'otherday',
-      2,
-      Icons.event_busy,
-      'فيه إيصالات من يوم تاني',
-      'Receipts from another day',
-      'تاريخ بعض الإيصالات مختلف عن يوم باقي الملف، فممكن تكون اتضافت بالغلط أو الملف فيه أكتر من يوم.',
-      'Some receipts have a different date from the rest of the file; they may have been added by mistake or the file spans more than one day.',
-      'راجع التواريخ المذكورة، ولو الملف مش بتاع اليوم علّمه غلط ✗.',
-      'Check the dates listed; if the file is not for this day, mark it wrong ✗.'),
+    'otherday',
+    2,
+    Icons.event_busy,
+    'فيه إيصالات من يوم تاني',
+    'Receipts from another day',
+    'تاريخ بعض الإيصالات مختلف عن يوم باقي الملف، فممكن تكون اتضافت بالغلط أو الملف فيه أكتر من يوم.',
+    'Some receipts have a different date from the rest of the file; they may have been added by mistake or the file spans more than one day.',
+    'راجع التواريخ المذكورة، ولو الملف مش بتاع اليوم علّمه غلط ✗.',
+    'Check the dates listed; if the file is not for this day, mark it wrong ✗.',
+  ),
   _NoteKind(
-      'machconf',
-      2,
-      Icons.compare_arrows,
-      'تعارض في رقم الماكينة',
-      'Machine mismatch',
-      'اسم الملف اتحدد لماكينة، لكن الإيصالات جواه بتقول إنها ماكينة تانية.',
-      'The file was named for one machine, but the receipts inside belong to another machine.',
-      'استخدم "تحديد الماكينة" من القايمة واختار الماكينة الصح.',
-      'Use "Assign machine" from the menu and pick the right machine.'),
+    'machconf',
+    2,
+    Icons.compare_arrows,
+    'تعارض في رقم الماكينة',
+    'Machine mismatch',
+    'اسم الملف اتحدد لماكينة، لكن الإيصالات جواه بتقول إنها ماكينة تانية.',
+    'The file was named for one machine, but the receipts inside belong to another machine.',
+    'استخدم "تحديد الماكينة" من القايمة واختار الماكينة الصح.',
+    'Use "Assign machine" from the menu and pick the right machine.',
+  ),
   _NoteKind(
-      'readfail',
-      2,
-      Icons.error_outline,
-      'فشل في قراءة صفحات',
-      'Pages failed to read',
-      'التطبيق ما قدرش يقرا صفحة أو أكتر (أو اتقفل أثناء العد)، فالعدد ممكن يكون ناقص.',
-      'The app could not read one or more pages (or it closed during counting), so the count may be incomplete.',
-      'اضغط "إعادة العد" وبعدين "بدء العد". لو اتكرر راجع الملف بنفسك.',
-      'Tap "Recount" then "Start counting". If it repeats, check the file yourself.'),
+    'readfail',
+    2,
+    Icons.error_outline,
+    'فشل في قراءة صفحات',
+    'Pages failed to read',
+    'التطبيق ما قدرش يقرا صفحة أو أكتر (أو اتقفل أثناء العد)، فالعدد ممكن يكون ناقص.',
+    'The app could not read one or more pages (or it closed during counting), so the count may be incomplete.',
+    'اضغط "إعادة العد" وبعدين "فحص إيصالات الدفع". لو اتكرر راجع الملف بنفسك.',
+    'Tap "Recount" then "Scan payment receipts". If it repeats, check the file yourself.',
+  ),
   _NoteKind(
-      'emptypages',
-      1,
-      Icons.insert_drive_file_outlined,
-      'صفحات من غير إيصالات',
-      'Pages without receipts',
-      'فيه صفحات في الملف التطبيق ما لقاش فيها أي إيصال (ممكن تكون صفحة فاضية أو صورة مش واضحة).',
-      'Some pages had no receipts detected (they may be blank or unclear).',
-      'افتح الصفحات المذكورة وتأكد إنها فعلاً فاضية.',
-      'Open the listed pages and make sure they are really empty.'),
+    'emptypages',
+    1,
+    Icons.insert_drive_file_outlined,
+    'صفحات من غير إيصالات',
+    'Pages without receipts',
+    'فيه صفحات في الملف التطبيق ما لقاش فيها أي إيصال (ممكن تكون صفحة فاضية أو صورة مش واضحة).',
+    'Some pages had no receipts detected (they may be blank or unclear).',
+    'افتح الصفحات المذكورة وتأكد إنها فعلاً فاضية.',
+    'Open the listed pages and make sure they are really empty.',
+  ),
   _NoteKind(
-      'methoddiff',
-      1,
-      Icons.difference_outlined,
-      'تضارب بين طريقتين للعد',
-      'Two counting methods disagree',
-      'التطبيق بيعد بطريقتين للتأكد، وفي صفحات معينة النتيجة اختلفت.',
-      'The app counts with two methods to double-check, and on some pages the results differ.',
-      'راجع الصفحات المذكورة لو العدد مهم ليك.',
-      'Check the listed pages if the exact count matters.'),
+    'methoddiff',
+    1,
+    Icons.difference_outlined,
+    'تضارب بين طريقتين للعد',
+    'Two counting methods disagree',
+    'التطبيق بيعد بطريقتين للتأكد، وفي صفحات معينة النتيجة اختلفت.',
+    'The app counts with two methods to double-check, and on some pages the results differ.',
+    'راجع الصفحات المذكورة لو العدد مهم ليك.',
+    'Check the listed pages if the exact count matters.',
+  ),
   _NoteKind(
-      'dup',
-      0,
-      Icons.content_copy,
-      'إيصال متكرر (للمعرفة)',
-      'Duplicate receipt (info)',
-      'نفس رقم الإيصال (RRN) ظهر أكتر من مرة في الملف، يعني غالباً اتصوّر مرتين أو اتحط مرتين. التطبيق ما خصمهوش من العدد. بيتكشف بس لو رقم الإيصال اتقرا في النسختين.',
-      'The same receipt number (RRN) appears more than once in the file, so it was probably photographed or inserted twice. It is NOT subtracted from the count. Only detected when the number was read on both copies.',
-      'افتح الصفحات المذكورة وشوف الإيصال. لو فعلاً مكرر احسب الفرق بنفسك أو امسح الصفحة.',
-      'Open the listed pages and look. If it really is a duplicate, adjust the count yourself or remove the page.'),
+    'dup',
+    0,
+    Icons.content_copy,
+    'إيصال متكرر (للمعرفة)',
+    'Duplicate receipt (info)',
+    'نفس رقم الإيصال (RRN) ظهر أكتر من مرة في الملف، يعني غالباً اتصوّر مرتين أو اتحط مرتين. التطبيق ما خصمهوش من العدد. بيتكشف بس لو رقم الإيصال اتقرا في النسختين.',
+    'The same receipt number (RRN) appears more than once in the file, so it was probably photographed or inserted twice. It is NOT subtracted from the count. Only detected when the number was read on both copies.',
+    'افتح الصفحات المذكورة وشوف الإيصال. لو فعلاً مكرر احسب الفرق بنفسك أو امسح الصفحة.',
+    'Open the listed pages and look. If it really is a duplicate, adjust the count yourself or remove the page.',
+  ),
   _NoteKind(
-      'nonpay',
-      0,
-      Icons.info_outline,
-      'مستند إقفال أو ملخص',
-      'Closing or summary document',
-      'الملف فيه إيصال إقفال أو ملخص أو إعادة طباعة. التطبيق تجاهله ومش محسوب في العدد.',
-      'The file contains a closing, summary or reprint receipt. The app ignored it and it is not counted.',
-      'مفيش حاجة مطلوبة، ده طبيعي.',
-      'Nothing to do, this is normal.'),
+    'nonpay',
+    0,
+    Icons.info_outline,
+    'مستند إقفال أو ملخص',
+    'Closing or summary document',
+    'الملف فيه إيصال إقفال أو ملخص أو إعادة طباعة. التطبيق تجاهله ومش محسوب في العدد.',
+    'The file contains a closing, summary or reprint receipt. The app ignored it and it is not counted.',
+    'مفيش حاجة مطلوبة، ده طبيعي.',
+    'Nothing to do, this is normal.',
+  ),
   _NoteKind(
-      'nofile',
-      2,
-      Icons.folder_off_outlined,
-      'الملف الأصلي مش موجود',
-      'Original file not found',
-      'الملف اتمسح أو اتنقل من مكانه، فالتطبيق مش قادر يعدّه.',
-      'The file was deleted or moved, so the app cannot count it.',
-      'رجّع الملف مكانه أو اعمل فحص من جديد.',
-      'Put the file back or scan again.'),
+    'nofile',
+    2,
+    Icons.folder_off_outlined,
+    'الملف الأصلي مش موجود',
+    'Original file not found',
+    'الملف اتمسح أو اتنقل من مكانه، فالتطبيق مش قادر يعدّه.',
+    'The file was deleted or moved, so the app cannot count it.',
+    'رجّع الملف مكانه أو اعمل فحص من جديد.',
+    'Put the file back or scan again.',
+  ),
   _NoteKind(
-      'datefail',
-      1,
-      Icons.calendar_month_outlined,
-      'التاريخ مش واضح',
-      'Date not clear',
-      'التطبيق ما قدرش يقرا تاريخ اليوم من الملف.',
-      'The app could not read the date from the file.',
-      'افتح الملف وتأكد من التاريخ بنفسك.',
-      'Open the file and check the date yourself.'),
+    'datefail',
+    1,
+    Icons.calendar_month_outlined,
+    'التاريخ مش واضح',
+    'Date not clear',
+    'التطبيق ما قدرش يقرا تاريخ اليوم من الملف.',
+    'The app could not read the date from the file.',
+    'افتح الملف وتأكد من التاريخ بنفسك.',
+    'Open the file and check the date yourself.',
+  ),
   _NoteKind(
-      'namefail',
-      2,
-      Icons.drive_file_rename_outline,
-      'فشلت التسمية',
-      'Naming failed',
-      'التطبيق ما قدرش يتعرف على الماكينة فمسمّاش الملف.',
-      'The app could not identify the machine so it did not rename the file.',
-      'استخدم "تحديد الماكينة" من القايمة.',
-      'Use "Assign machine" from the menu.'),
+    'namefail',
+    2,
+    Icons.drive_file_rename_outline,
+    'فشلت التسمية',
+    'Naming failed',
+    'التطبيق ما قدرش يتعرف على الماكينة فمسمّاش الملف.',
+    'The app could not identify the machine so it did not rename the file.',
+    'استخدم "تحديد الماكينة" من القايمة.',
+    'Use "Assign machine" from the menu.',
+  ),
   _NoteKind(
-      'idweak',
-      2,
-      Icons.help_outline,
-      'الماكينة مش مؤكدة',
-      'Machine not confirmed',
-      'رقم الماكينة (Terminal ID) ما اتقراش بوضوح، فالتطبيق خمّن الماكينة من بيانات تانية أو لقاها في أكتر من ملف.',
-      'The Terminal ID was not read clearly, so the app guessed the machine from other data or found it in more than one file.',
-      'اتأكد من الماكينة، ولو غلط استخدم "تحديد الماكينة".',
-      'Verify the machine; if wrong, use "Assign machine".'),
+    'idweak',
+    2,
+    Icons.help_outline,
+    'الماكينة مش مؤكدة',
+    'Machine not confirmed',
+    'رقم الماكينة (Terminal ID) ما اتقراش بوضوح، فالتطبيق خمّن الماكينة من بيانات تانية أو لقاها في أكتر من ملف.',
+    'The Terminal ID was not read clearly, so the app guessed the machine from other data or found it in more than one file.',
+    'اتأكد من الماكينة، ولو غلط استخدم "تحديد الماكينة".',
+    'Verify the machine; if wrong, use "Assign machine".',
+  ),
   _NoteKind(
-      'other',
-      1,
-      Icons.report_problem_outlined,
-      'ملاحظة تانية',
-      'Other note',
-      'ملاحظة من التطبيق مش متصنفة.',
-      'An unclassified note from the app.',
-      'اقراها وقرر لو محتاجة مراجعة.',
-      'Read it and decide whether it needs review.'),
+    'other',
+    1,
+    Icons.report_problem_outlined,
+    'ملاحظة تانية',
+    'Other note',
+    'ملاحظة من التطبيق مش متصنفة.',
+    'An unclassified note from the app.',
+    'اقراها وقرر لو محتاجة مراجعة.',
+    'Read it and decide whether it needs review.',
+  ),
 ];
 
 final List<List<Object>> _noteRules = [
@@ -9092,7 +16687,12 @@ final List<List<Object>> _noteRules = [
   [RegExp(r'الملف الأصلي مش موجود'), 'nofile'],
   [RegExp(r'مش قادر أعرف التاريخ'), 'datefail'],
   [RegExp(r'فشل التسمية|فشل التعريف'), 'namefail'],
-  [RegExp(r'Terminal ID|مش واضح|مش قادر أعرف الماكينة|نفس ماكينة|اتعرفت كمان|الوحدة اتحددت'), 'idweak'],
+  [
+    RegExp(
+      r'Terminal ID|مش واضح|مش قادر أعرف الماكينة|نفس ماكينة|اتعرفت كمان|الوحدة اتحددت',
+    ),
+    'idweak',
+  ],
 ];
 
 _NoteKind _noteKindOf(String n) {
@@ -9102,6 +16702,15 @@ _NoteKind _noteKindOf(String n) {
     }
   }
   return _kNoteKinds.last;
+}
+
+// طول تسلسل الـ RRN بس لو أرقام RRN اتقرت لـ 80% من الإيصالات على الأقل (نفس شرط ملاحظة التسلسل).
+// لو القراءة أقل من كده، المدى المحسوب من كام رقم مقروء مالوش معنى (مثلاً "زيادة 129") فمش بنعرضه كفرق.
+int? _seqLenReliable(MResult r) {
+  final s = _statsOf(r);
+  if (s.seqLen == null || s.full == null || r.count <= 0) return null;
+  if (s.full! < r.count * 0.8) return null;
+  return s.seqLen;
 }
 
 class _MStats {
@@ -9136,18 +16745,27 @@ class _St {
 
 _St _statusOf(MResult r) {
   if (r.excluded) return const _St('مستبعد', 'Excluded', Colors.grey);
-  if (r.pending) return const _St('لسه ما اتعدّش', 'Not counted yet', Colors.blueGrey);
-  if (r.verdict > 0) return const _St('اتراجع: صح', 'Reviewed: OK', Colors.green);
-  if (r.ok && r.softWarn) return const _St('سليم ⚠️ فرق بسيط', 'OK ⚠️ small difference', Colors.amber);
+  if (r.pending)
+    return const _St('لسه ما اتعدّش', 'Not counted yet', Colors.blueGrey);
+  if (r.verdict > 0)
+    return const _St('اتراجع: صح', 'Reviewed: OK', Colors.green);
+  if (r.ok && r.softWarn)
+    return const _St(
+      'سليم ⚠️ فرق بسيط',
+      'OK ⚠️ small difference',
+      Colors.amber,
+    );
   if (r.ok) return const _St('سليم', 'OK', Colors.green);
-  return const _St('محتاج مراجعة', 'Needs review', Colors.orange);
+  return const _St('محتاج مراجعة', 'Needs review', kReviewTone);
 }
 
 // الباتش = العدد اللي مكتوب في خانة "الصح" (من إيصال الباتش)، والفعلي = العدد اللي التطبيق عدّه
 int? _batchManual(MResult r) => int.tryParse(r.ctl.text.trim());
-int? _batchAutoOf(MResult r) => r.orderNum == null ? null : closingTxn.value[r.orderNum!];
+int? _batchAutoOf(MResult r) =>
+    r.orderNum == null ? null : closingTxn.value[r.orderNum!];
 int? _batchOf(MResult r) => _batchManual(r) ?? _batchAutoOf(r);
-bool _batchIsAuto(MResult r) => _batchManual(r) == null && _batchAutoOf(r) != null;
+bool _batchIsAuto(MResult r) =>
+    _batchManual(r) == null && _batchAutoOf(r) != null;
 
 // مطابقة الباتش: لو انت راجعت الملف يدوي وعلّمته صح ✓ يتحسب مطابق (أخضر) حتى لو العدد المقروء مختلف عن رقم الباتش.
 // null = مفيش حاجة نقارنها. الرقم اللي بتكتبه بإيدك في خانة "الصح" بيغلب الرقم التلقائي من التقفيل.
@@ -9166,10 +16784,13 @@ int? _batchDiff(MResult r) {
 
 String _diffText(BuildContext c, int d) => d == 0
     ? _l(c, 'مطابق ✓', 'Match ✓')
-    : (d > 0 ? _l(c, 'ناقص $d', 'Missing $d') : _l(c, 'زيادة ${-d}', 'Extra ${-d}'));
+    : (d > 0
+          ? _l(c, 'ناقص $d', 'Missing $d')
+          : _l(c, 'زيادة ${-d}', 'Extra ${-d}'));
 
-MaterialColor _diffColor(int d) =>
-    d == 0 ? Colors.green : (d.abs() < kSoftGap ? Colors.amber : (d > 0 ? Colors.red : Colors.orange));
+MaterialColor _diffColor(int d) => d == 0
+    ? Colors.green
+    : (d.abs() < kSoftGap ? Colors.amber : (d > 0 ? Colors.red : kReviewTone));
 
 // فرق الباتش بسيط (أقل من kSoftGap): تحذير أصفر بدل الأحمر
 bool _batchSoft(MResult r) {
@@ -9180,32 +16801,615 @@ bool _batchSoft(MResult r) {
 
 String _mSummary(BuildContext c, MResult r) {
   if (r.excluded) return _l(c, 'مستبعد (علامة غلط)', 'Excluded (marked wrong)');
-  if (r.pending) return _l(c, 'لسه ما اتعدّش (اضغط بدء العد)', 'Not counted yet (tap Start counting)');
-  final b = StringBuffer('${_l(c, 'عدد المعاملات', 'Transactions')}: ${r.count}');
-  final bt = _batchOf(r);
-  final d = _batchDiff(r);
-  if (bt != null && d != null) {
-    final tag = _batchIsAuto(r)
-        ? _l(c, ' (من التقفيل)', ' (from closing)')
-        : (_batchManual(r) != null ? _l(c, ' (يدوي)', ' (manual)') : '');
-    final res = (r.verdict > 0 && d != 0)
-        ? _l(c, 'راجعته يدوي: صح ✓', 'Manually reviewed: OK ✓')
-        : _diffText(c, d);
-    b.write('\n${_l(c, 'الباتش', 'Batch')}: $bt$tag • ${_l(c, 'الفعلي', 'Actual')}: ${r.count} • $res');
-  }
-  return b.toString();
+  if (r.pending)
+    return _l(
+      c,
+      'لسه ما اتعدّش (اضغط فحص إيصالات الدفع)',
+      'Not counted yet (tap Scan payment receipts)',
+    );
+  // الأرقام دايماً إنجليزي (Dart بيكتب الأرقام ASCII حتى لو الواجهة عربي)
+  final manual = _batchManual(r);
+  final n = r.orderNum;
+  final batch = manual ?? (n == null ? null : batchTxnByNum[n]);
+  String v(int? x) => x == null ? '—' : '$x';
+  // ملاحظة: رسالة "فرق بسيط - سليم" بقت بتظهر جوه تفاصيل الكارت بس
+  return '${_l(c, 'عدد الإيصالات', 'Receipts')}: ${r.count}\n'
+      '${_l(c, 'الباتش', 'Batch')}: ${v(batch)}';
 }
 
-Widget _statusChip(BuildContext c, _St st) => Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
-      decoration: BoxDecoration(
-        color: _tintBg(c, st.color),
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: _tintBorder(c, st.color)),
+// ───────── كارت الماكينة (تاب إيصالات الدفع): مربعات أرقام + شارات ─────────
+int? _mBatchShown(MResult r) {
+  final manual = _batchManual(r);
+  final n = r.orderNum;
+  return manual ?? (n == null ? null : batchTxnByNum[n]);
+}
+
+class _MName {
+  final String order, unit, date;
+  final String? idx;
+  const _MName(this.order, this.unit, this.idx, this.date);
+}
+
+// اسم الملف: رقم.الوحدة[.ترتيب].يوم.يوم.شهر  ←  بنفصله علشان نعرضه على سطرين
+_MName? _splitMName(String? name) {
+  if (name == null) return null;
+  final parts = name.split('.');
+  final di = parts.lastIndexOf('يوم');
+  if (di < 2 || parts.length - di < 3) return null;
+  var head = parts.sublist(1, di);
+  String? idx;
+  if (head.length >= 2 && RegExp(r'^\d+$').hasMatch(head.last)) {
+    idx = head.last;
+    head = head.sublist(0, head.length - 1);
+  }
+  return _MName(
+    parts.first,
+    head.join(' '),
+    idx,
+    '${parts[di + 1]}.${parts[di + 2]}',
+  );
+}
+
+Widget _mTitle(BuildContext c, MResult r) {
+  final n = _splitMName(r.newName);
+  final cs = Theme.of(c).colorScheme;
+  final main = n == null
+      ? (r.newName ?? '؟ ${r.pdfName}')
+      : '${n.unit}${n.idx != null ? ' ${n.idx}' : ''}';
+  // سطر واحد: الاسم + (ماكينة • التاريخ) بخط صغير جنبه
+  return Row(
+    children: [
+      if (r.softWarn)
+        Padding(
+          padding: const EdgeInsetsDirectional.only(end: 4),
+          child: Icon(
+            Icons.warning_amber,
+            size: 16,
+            color: _tintBorder(c, Colors.amber),
+          ),
+        ),
+      Flexible(
+        child: w.Text.rich(
+          TextSpan(
+            children: [
+              TextSpan(
+                text: tr(main),
+                style: TextStyle(
+                  fontWeight: FontWeight.bold,
+                  fontSize: 15,
+                  decoration: r.excluded ? TextDecoration.lineThrough : null,
+                ),
+              ),
+              if (n != null)
+                TextSpan(
+                  text:
+                      '   ${_l(c, 'ماكينة', 'Machine')} ${n.order} • ${n.date}',
+                  style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
+                ),
+            ],
+          ),
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
       ),
-      child: w.Text(_l(c, st.ar, st.en),
-          style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: _tintFg(c, st.color))),
+      if (!r.ok && !r.excluded)
+        Padding(
+          padding: const EdgeInsetsDirectional.only(start: 6),
+          child: Icon(Icons.swipe, size: 14, color: cs.onSurfaceVariant),
+        ),
+    ],
+  );
+}
+
+Widget _statBox(
+  BuildContext c,
+  String label,
+  String value,
+  MaterialColor? tone,
+) {
+  final cs = Theme.of(c).colorScheme;
+  return Expanded(
+    child: Container(
+      padding: const EdgeInsets.symmetric(vertical: 3, horizontal: 4),
+      decoration: BoxDecoration(
+        color: tone == null
+            ? cs.surfaceContainerHighest.withAlpha(120)
+            : _tintBg(c, tone),
+        borderRadius: BorderRadius.circular(8),
+        border: tone == null
+            ? null
+            : Border.all(color: _tintBorder(c, tone), width: 0.8),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            value,
+            style: TextStyle(
+              fontSize: 14.5,
+              fontWeight: FontWeight.bold,
+              color: tone == null ? null : _tintFg(c, tone),
+            ),
+          ),
+          Text(
+            label,
+            style: TextStyle(fontSize: 10, color: cs.onSurfaceVariant),
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
+// شارة تحذير صغيرة (بدل سطور النص الطويلة)
+Widget _flagChip(BuildContext c, String text, MaterialColor col) => Container(
+  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+  decoration: BoxDecoration(
+    color: _tintBg(c, col),
+    border: Border.all(color: _tintBorder(c, col), width: 0.8),
+    borderRadius: BorderRadius.circular(12),
+  ),
+  child: Text(
+    text,
+    style: TextStyle(
+      fontSize: 11,
+      fontWeight: FontWeight.bold,
+      color: _tintFg(c, col),
+    ),
+  ),
+);
+
+Widget _mSubtitle(BuildContext c, MResult r, bool busy) {
+  final cs = Theme.of(c).colorScheme;
+  if (r.excluded || r.pending) {
+    return Text(
+      r.pending && busy
+          ? _l(c, 'بيتعدّ...', 'Counting...')
+          : (r.pending
+                ? _l(c, 'لسه ما اتعدّش', 'Not counted yet')
+                : _mSummary(c, r)),
+      style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
     );
+  }
+  final match = _batchMatch(r);
+  final soft = _batchSoft(r);
+  final batch = _mBatchShown(r);
+  final seqLen = _seqLenReliable(r);
+  String v(int? x) => x == null ? '—' : '$x';
+  MaterialColor? gap(int? x) {
+    if (r.verdict > 0 || x == null || x == r.count) return null;
+    return (x - r.count).abs() < kSoftGap ? Colors.amber : Colors.red;
+  }
+
+  // الزيادة والنقص بالرقم: المتوقع - الفعلي (موجب = ناقص، سالب = زيادة)
+  final gaps = <Widget>[];
+  if (r.verdict <= 0) {
+    void addGap(String src, int? expected) {
+      if (expected == null) return;
+      final d = expected - r.count;
+      if (d == 0) return;
+      gaps.add(
+        _flagChip(
+          c,
+          '$src: ${_diffText(c, d)}',
+          d.abs() < kSoftGap ? Colors.amber : Colors.red,
+        ),
+      );
+    }
+
+    addGap(_l(c, 'عن الباتش', 'vs batch'), batch);
+    addGap(_l(c, 'عن التسلسل', 'vs sequence'), seqLen);
+  }
+  final hasNotes = r.notes.any((n) => _noteKindOf(n).sev > 0);
+
+  final MaterialColor? cTone = r.verdict > 0
+      ? Colors.green
+      : (match == null
+            ? null
+            : (match ? Colors.green : (soft ? Colors.amber : Colors.red)));
+  return Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      Padding(
+        padding: const EdgeInsets.only(top: 3),
+        child: Row(
+          children: [
+            _statBox(c, _l(c, 'الإيصالات', 'Receipts'), '${r.count}', cTone),
+            const SizedBox(width: 6),
+            _statBox(c, _l(c, 'الباتش', 'Batch'), v(batch), gap(batch)),
+          ],
+        ),
+      ),
+      // نفس الشكل لكل الكروت: المربعات + صف شارات دايماً (شارة "سليم" لو مفيش حاجة)
+      Padding(
+        padding: const EdgeInsets.only(top: 4),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 22),
+          child: Wrap(
+            spacing: 6,
+            runSpacing: 4,
+            children: [
+              ...gaps,
+              if (r.verdict > 0)
+                _flagChip(
+                  c,
+                  _l(c, '✓ اتراجع: صح', '✓ Reviewed: OK'),
+                  Colors.green,
+                ),
+              if (gaps.isEmpty && !hasNotes && r.ok && r.verdict <= 0)
+                _flagChip(c, _l(c, '✓ سليم', '✓ OK'), Colors.green),
+              if (hasNotes)
+                _flagChip(
+                  c,
+                  _l(
+                    c,
+                    '⚠️ ${r.notes.where((n) => _noteKindOf(n).sev > 0).length} ملاحظة',
+                    '⚠️ ${r.notes.where((n) => _noteKindOf(n).sev > 0).length} note(s)',
+                  ),
+                  kReviewTone,
+                ),
+            ],
+          ),
+        ),
+      ),
+    ],
+  );
+}
+
+Color _mStripColor(MResult r) {
+  if (r.excluded) return Colors.grey;
+  if (r.pending) return Colors.blueGrey;
+  final m = _batchMatch(r);
+  if (r.verdict > 0 || m == true) return Colors.green;
+  if (m == false) return _batchSoft(r) ? Colors.amber : Colors.red;
+  return r.ok ? Colors.green : kReviewTone;
+}
+
+Color _itemStatusColor(ReceiptItem i) {
+  if (i.reprintSummary) return Colors.red;
+  if (i.needsReview) return kReviewTone;
+  if (i.ignoredDoc || i.ign == 'drop' || i.userExcluded) return Colors.grey;
+  if (i.tid != null && i.amount > 0) return Colors.green;
+  return Colors.red;
+}
+
+// ───────── أدوات القوائم: عدّاد المراجعة + بحث + ترتيب + حالة فاضية + هيكل تحميل ─────────
+// true = كل صفحة في الـ PDF بنسبة الباتش نفسه (بتملا عرض الشاشة من غير تكبير).
+// false = رجوع لصفحات A4 زي الأول.
+const bool kFitPageToReceipt = true;
+
+// بيقرا أبعاد صورة JPEG من الهيدر من غير ما يفكها. null لو مش JPEG.
+List<int>? _jpegSize(Uint8List b) {
+  if (b.length < 4 || b[0] != 0xFF || b[1] != 0xD8) return null;
+  var i = 2;
+  while (i + 9 < b.length) {
+    if (b[i] != 0xFF) {
+      i++;
+      continue;
+    }
+    final m = b[i + 1];
+    if (m == 0xFF) {
+      i++;
+      continue;
+    }
+    if (m == 0xD8 || m == 0x01 || (m >= 0xD0 && m <= 0xD7)) {
+      i += 2;
+      continue;
+    }
+    if (m >= 0xC0 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC) {
+      final h = (b[i + 5] << 8) | b[i + 6];
+      final w0 = (b[i + 7] << 8) | b[i + 8];
+      return (w0 > 0 && h > 0) ? <int>[w0, h] : null;
+    }
+    i += 2 + ((b[i + 2] << 8) | b[i + 3]);
+  }
+  return null;
+}
+
+void _stableSort<T>(List<T> l, int Function(T, T) cmp) {
+  final idx = <T, int>{for (var i = 0; i < l.length; i++) l[i]: i};
+  l.sort((a, b) {
+    final c = cmp(a, b);
+    return c != 0 ? c : idx[a]!.compareTo(idx[b]!);
+  });
+}
+
+Widget _listTools(
+  BuildContext context, {
+  required int remaining,
+  required int total,
+  required TextEditingController controller,
+  required void Function(String) onQuery,
+  required int sort,
+  required List<String> sortLabels,
+  required void Function(int) onSort,
+}) {
+  final cs = Theme.of(context).colorScheme;
+  final done = total - remaining;
+  final allOk = remaining == 0;
+  return Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      if (total > 0)
+        Padding(
+          padding: const EdgeInsets.only(top: 6, bottom: 6),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: w.Text(
+                      allOk
+                          ? _l(
+                              context,
+                              '✅ كله تمام - مفيش حاجة للمراجعة',
+                              '✅ All good - nothing to review',
+                            )
+                          : _l(
+                              context,
+                              'فاضل $remaining للمراجعة من $total',
+                              '$remaining left to review of $total',
+                            ),
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.bold,
+                        color: allOk
+                            ? _tintFg(context, Colors.green)
+                            : _tintFg(context, kReviewTone),
+                      ),
+                    ),
+                  ),
+                  w.Text(
+                    '${(done * 100 / total).round()}%',
+                    style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 4),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(6),
+                child: LinearProgressIndicator(
+                  value: done / total,
+                  minHeight: 6,
+                  color: allOk
+                      ? _tone(context, Colors.green)
+                      : _tone(context, kReviewTone),
+                ),
+              ),
+            ],
+          ),
+        ),
+      Row(
+        children: [
+          Expanded(
+            child: SizedBox(
+              height: 40,
+              child: TextField(
+                controller: controller,
+                onChanged: onQuery,
+                style: const TextStyle(fontSize: 14),
+                decoration: InputDecoration(
+                  isDense: true,
+                  hintText: _l(
+                    context,
+                    'بحث: وحدة / رقم ماكينة / مبلغ',
+                    'Search: unit / machine / amount',
+                  ),
+                  prefixIcon: const Icon(Icons.search, size: 20),
+                  suffixIcon: controller.text.isEmpty
+                      ? null
+                      : IconButton(
+                          icon: const Icon(Icons.close, size: 18),
+                          onPressed: () {
+                            controller.clear();
+                            onQuery('');
+                          },
+                        ),
+                  contentPadding: const EdgeInsets.symmetric(vertical: 8),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(20),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          PopupMenuButton<int>(
+            tooltip: _l(context, 'ترتيب', 'Sort'),
+            icon: Icon(Icons.sort, color: sort == 0 ? null : cs.primary),
+            onSelected: onSort,
+            itemBuilder: (_) => [
+              for (var i = 0; i < sortLabels.length; i++)
+                CheckedPopupMenuItem<int>(
+                  value: i,
+                  checked: sort == i,
+                  child: w.Text(sortLabels[i]),
+                ),
+            ],
+          ),
+        ],
+      ),
+      const SizedBox(height: 4),
+    ],
+  );
+}
+
+Widget _emptyState(
+  BuildContext context,
+  IconData icon,
+  String title,
+  String sub, {
+  String? actionLabel,
+  VoidCallback? onAction,
+}) {
+  final cs = Theme.of(context).colorScheme;
+  return Padding(
+    padding: const EdgeInsets.symmetric(vertical: 28, horizontal: 24),
+    child: Column(
+      children: [
+        Container(
+          width: 64,
+          height: 64,
+          decoration: BoxDecoration(
+            color: cs.primary.withAlpha(30),
+            borderRadius: BorderRadius.circular(20),
+            border: Border.all(color: cs.primary.withAlpha(80)),
+          ),
+          child: Icon(icon, size: 30, color: cs.primary),
+        ),
+        const SizedBox(height: 14),
+        w.Text(
+          title,
+          textAlign: TextAlign.center,
+          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+        ),
+        const SizedBox(height: 4),
+        w.Text(
+          sub,
+          textAlign: TextAlign.center,
+          style: TextStyle(
+            fontSize: 12.5,
+            height: 1.4,
+            color: cs.onSurfaceVariant,
+          ),
+        ),
+        if (actionLabel != null && onAction != null) ...[
+          const SizedBox(height: 16),
+          FilledButton.icon(
+            onPressed: onAction,
+            icon: const Icon(Icons.play_arrow_rounded),
+            label: w.Text(actionLabel),
+            style: FilledButton.styleFrom(
+              minimumSize: const Size(0, 46),
+              padding: const EdgeInsets.symmetric(horizontal: 24),
+            ),
+          ),
+        ],
+      ],
+    ),
+  );
+}
+
+// هيكل تحميل نابض أثناء أول فحص (بدل قائمة فاضية)
+class _SkeletonList extends StatefulWidget {
+  const _SkeletonList();
+  @override
+  State<_SkeletonList> createState() => _SkeletonListState();
+}
+
+class _SkeletonListState extends State<_SkeletonList>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _c = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 900),
+  )..repeat(reverse: true);
+
+  @override
+  void dispose() {
+    _c.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final base = cs.surfaceContainerHighest;
+    Widget bar(double wd, double h) => Container(
+      width: wd,
+      height: h,
+      decoration: BoxDecoration(
+        color: base,
+        borderRadius: BorderRadius.circular(6),
+      ),
+    );
+    return FadeTransition(
+      opacity: Tween<double>(begin: 0.35, end: 1).animate(_c),
+      child: Column(
+        children: [
+          for (var i = 0; i < 4; i++)
+            Card(
+              margin: const EdgeInsets.symmetric(vertical: 4),
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 48,
+                      height: 48,
+                      decoration: BoxDecoration(
+                        color: base,
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          bar(140, 14),
+                          const SizedBox(height: 8),
+                          bar(double.infinity, 28),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+// أزرار كبيرة لتقرير الإيصال (صح / غلط) + أزرار ثانوية
+Widget _bigVerdict(
+  BuildContext c,
+  IconData icon,
+  String label,
+  MaterialColor col,
+  VoidCallback? onTap, {
+  bool selected = false,
+}) => FilledButton.icon(
+  onPressed: onTap,
+  icon: Icon(icon, size: 24),
+  label: w.Text(label),
+  style: FilledButton.styleFrom(
+    minimumSize: const Size(0, 58),
+    textStyle: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+    backgroundColor: selected ? col.shade700 : _tintBg(c, col, strong: true),
+    foregroundColor: selected ? Colors.white : _tintFg(c, col),
+  ),
+);
+
+Widget _bigAct(IconData icon, String label, VoidCallback? onTap) =>
+    FilledButton.tonalIcon(
+      onPressed: onTap,
+      icon: Icon(icon, size: 22),
+      label: w.Text(label),
+      style: FilledButton.styleFrom(
+        minimumSize: const Size(0, 50),
+        padding: const EdgeInsets.symmetric(horizontal: 20),
+        textStyle: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+      ),
+    );
+
+Widget _statusChip(BuildContext c, _St st) => Container(
+  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+  decoration: BoxDecoration(
+    color: _tintBg(c, st.color),
+    borderRadius: BorderRadius.circular(20),
+    border: Border.all(color: _tintBorder(c, st.color)),
+  ),
+  child: w.Text(
+    _l(c, st.ar, st.en),
+    style: TextStyle(
+      fontSize: 12,
+      fontWeight: FontWeight.bold,
+      color: _tintFg(c, st.color),
+    ),
+  ),
+);
 
 class ReceiptReportPage extends StatefulWidget {
   final MResult r;
@@ -9243,57 +17447,260 @@ class _ReceiptReportPageState extends State<ReceiptReportPage> {
     for (final n in r.notes) {
       groups.putIfAbsent(_noteKindOf(n).key, () => <String>[]).add(n);
     }
-    final kinds = groups.keys.map((k) => _kNoteKinds.firstWhere((e) => e.key == k)).toList()
-      ..sort((a, b) => b.sev.compareTo(a.sev));
+    final kinds =
+        groups.keys
+            .map((k) => _kNoteKinds.firstWhere((e) => e.key == k))
+            .toList()
+          ..sort((a, b) => b.sev.compareTo(a.sev));
+    final attention = kinds.where((k) => k.sev > 0).toList();
+    final infos = kinds.where((k) => k.sev == 0).toList();
 
     Widget section(String t, List<Widget> kids) => Card(
-          margin: const EdgeInsets.only(bottom: 8),
-          child: Padding(
-            padding: const EdgeInsets.all(12),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                w.Text(t, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
-                const SizedBox(height: 8),
-                ...kids,
-              ],
+      margin: const EdgeInsets.only(bottom: 8),
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            w.Text(
+              t,
+              style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
+            ),
+            const SizedBox(height: 8),
+            ...kids,
+          ],
+        ),
+      ),
+    );
+    Widget kv(String k, String v, {Color? color}) => Padding(
+      padding: const EdgeInsets.symmetric(vertical: 3),
+      child: Row(
+        children: [
+          Expanded(
+            child: w.Text(
+              k,
+              style: TextStyle(fontSize: 13, color: cs.onSurfaceVariant),
             ),
           ),
-        );
-    Widget kv(String k, String v, {Color? color}) => Padding(
-          padding: const EdgeInsets.symmetric(vertical: 3),
-          child: Row(
-            children: [
-              Expanded(child: w.Text(k, style: TextStyle(fontSize: 13, color: cs.onSurfaceVariant))),
-              w.Text(v, style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: color)),
-            ],
+          w.Text(
+            v,
+            style: TextStyle(
+              fontSize: 14,
+              fontWeight: FontWeight.bold,
+              color: color,
+            ),
           ),
-        );
+        ],
+      ),
+    );
     String pad6(int? n) => (n ?? 0).toString().padLeft(6, '0');
 
+    // مربع رقم كبير في الخلاصة
+    Widget big(
+      String label,
+      String value,
+      MaterialColor c, {
+      double size = 22,
+    }) => Expanded(
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 10),
+        decoration: BoxDecoration(
+          color: _tintBg(context, c, soft: true),
+          border: Border.all(color: _tintBorder(context, c)),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Column(
+          children: [
+            w.Text(
+              value,
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontSize: size,
+                fontWeight: FontWeight.bold,
+                color: _tintFg(context, c),
+              ),
+            ),
+            const SizedBox(height: 2),
+            w.Text(
+              label,
+              style: TextStyle(fontSize: 11, color: _tintFg(context, c)),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    // جملة واحدة بسيطة تقول الوضع إيه
+    final String plain;
+    if (r.pending) {
+      plain = _l(
+        context,
+        'الملف لسه ما اتعدّش.',
+        'This file has not been counted yet.',
+      );
+    } else if (r.verdict > 0) {
+      plain = _l(
+        context,
+        'انت راجعته وعلّمته صح ✓.',
+        'You reviewed it and marked it OK ✓.',
+      );
+    } else if (bt == null || bd == null) {
+      plain = _l(
+        context,
+        'مفيش باتش للمقارنة. اكتب الباتش تحت لو عايز تقارن.',
+        'No batch to compare with. Enter the batch below to compare.',
+      );
+    } else if (bd == 0) {
+      plain = _l(
+        context,
+        'العدد مطابق للباتش، مفيش حاجة مطلوبة.',
+        'The count matches the batch. Nothing to do.',
+      );
+    } else if (attention.isEmpty) {
+      plain = _l(
+        context,
+        'فيه فرق عن الباتش. افتح الملف وراجع.',
+        'There is a difference from the batch. Open the file and check.',
+      );
+    } else {
+      plain = _l(
+        context,
+        'فيه فرق عن الباتش، وتحت ${attention.length} حاجة تستاهل تبص عليها.',
+        'There is a difference from the batch; see the ${attention.length} item(s) below.',
+      );
+    }
+    final MaterialColor diffCol = r.verdict > 0
+        ? Colors.green
+        : (bd == null ? Colors.blueGrey : _diffColor(bd));
+
+    Widget noteCard(_NoteKind k) {
+      final MaterialColor col = k.sev == 2
+          ? Colors.red
+          : (k.sev == 1 ? kReviewTone : Colors.blue);
+      return Container(
+        margin: const EdgeInsets.only(bottom: 8),
+        padding: const EdgeInsets.fromLTRB(10, 10, 10, 4),
+        decoration: BoxDecoration(
+          color: _tintBg(context, col, soft: true),
+          border: Border.all(color: _tintBorder(context, col)),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(k.icon, size: 20, color: _tintFg(context, col)),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: w.Text(
+                    _l(context, k.titleAr, k.titleEn),
+                    style: TextStyle(
+                      fontWeight: FontWeight.bold,
+                      color: _tintFg(context, col),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            for (final n in groups[k.key]!)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 2),
+                child: Text('• $n', style: const TextStyle(fontSize: 13)),
+              ),
+            const SizedBox(height: 4),
+            w.Text(
+              '${_l(context, 'تعمل إيه؟', 'What to do')}: ${_l(context, k.fixAr, k.fixEn)}',
+              style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold),
+            ),
+            Theme(
+              data: Theme.of(context)
+                  .copyWith(dividerColor: Colors.transparent),
+              child: ExpansionTile(
+                tilePadding: EdgeInsets.zero,
+                childrenPadding: const EdgeInsets.only(bottom: 8),
+                dense: true,
+                title: w.Text(
+                  _l(context, 'ليه الملاحظة دي؟', 'Why this note?'),
+                  style: const TextStyle(fontSize: 12),
+                ),
+                children: [
+                  Align(
+                    alignment: AlignmentDirectional.centerStart,
+                    child: w.Text(
+                      _l(context, k.whyAr, k.whyEn),
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
     final numbers = <Widget>[
-      kv(_l(context, 'عدد المعاملات المعدودة', 'Counted transactions'), r.pending ? '—' : '${r.count}'),
-      if (stats.pages != null) kv(_l(context, 'عدد الصفحات', 'Pages'), '${stats.pages}'),
-      if (stats.full != null) kv(_l(context, 'إيصالات مقروءة كاملة', 'Fully read receipts'), '${stats.full}'),
-      if (stats.partial != null)
-        kv(_l(context, 'إيصالات ناقصة القراءة', 'Partially read receipts'), '${stats.partial}',
-            color: stats.partial! > 0 ? Colors.orange : null),
-      if (stats.seqMin != null)
-        kv(_l(context, 'تسلسل الإيصالات', 'Receipt sequence'), '${pad6(stats.seqMin)} ... ${pad6(stats.seqMax)}', color: Colors.blueAccent),
-      if (stats.seqLen != null)
-        kv(_l(context, 'العدد المتوقع من التسلسل', 'Expected from sequence'), '${stats.seqLen}'),
-      if (stats.seqLen != null && !r.pending)
+      kv(
+        _l(context, 'عدد المعاملات المعدودة', 'Counted transactions'),
+        r.pending ? '—' : '${r.count}',
+      ),
+      if (stats.pages != null)
+        kv(_l(context, 'عدد الصفحات', 'Pages'), '${stats.pages}'),
+      if (stats.full != null)
         kv(
-            _l(context, 'الفرق عن التسلسل', 'Difference from sequence'),
-            r.count == stats.seqLen ? _l(context, 'مطابق ✓', 'Match ✓') : '${r.count - stats.seqLen!}  (الفعلي - المتوقع)',
-            color: r.count == stats.seqLen ? Colors.green : Colors.orange),
+          _l(context, 'إيصالات مقروءة كاملة', 'Fully read receipts'),
+          '${stats.full}',
+        ),
+      if (stats.partial != null)
+        kv(
+          _l(context, 'إيصالات ناقصة القراءة', 'Partially read receipts'),
+          '${stats.partial}',
+          color: stats.partial! > 0 ? kReviewTone : null,
+        ),
+      if (stats.seqMin != null)
+        kv(
+          _l(context, 'تسلسل الإيصالات', 'Receipt sequence'),
+          '${pad6(stats.seqMin)} ... ${pad6(stats.seqMax)}',
+          color: _tone(context, Colors.blue),
+        ),
+      if (stats.seqLen != null)
+        kv(
+          _l(context, 'العدد المتوقع من التسلسل', 'Expected from sequence'),
+          '${stats.seqLen}',
+        ),
+      if (stats.seqLen != null && !r.pending && _seqLenReliable(r) == null)
+        kv(
+          _l(context, 'الفرق عن التسلسل', 'Difference from sequence'),
+          _l(
+            context,
+            'مش محسوب: أرقام RRN المقروءة قليلة (${stats.full ?? 0} من ${r.count})',
+            'Not computed: too few RRNs read (${stats.full ?? 0} of ${r.count})',
+          ),
+        ),
+      if (stats.seqLen != null && !r.pending && _seqLenReliable(r) != null)
+        kv(
+          _l(context, 'الفرق عن التسلسل', 'Difference from sequence'),
+          r.count == stats.seqLen
+              ? _l(context, 'مطابق ✓', 'Match ✓')
+              : '${r.count - stats.seqLen!}  (الفعلي - المتوقع)',
+          color: r.count == stats.seqLen
+              ? _tone(context, Colors.green)
+              : _tone(context, kReviewTone),
+        ),
     ];
 
     return Scaffold(
-      appBar: AppBar(title: w.Text(_l(context, 'تقرير الإيصال', 'Receipt report'))),
+      appBar: AppBar(
+        toolbarHeight: 54,
+        title: w.Text(_l(context, 'تقرير الإيصال', 'Receipt report')),
+        actions: const [HeaderButtons()],
+      ),
       body: ListView(
         padding: const EdgeInsets.all(8),
         children: [
+          // 1) مين الملف وحالته
           Card(
             margin: const EdgeInsets.only(bottom: 8),
             child: Padding(
@@ -9304,36 +17711,210 @@ class _ReceiptReportPageState extends State<ReceiptReportPage> {
                   Row(
                     children: [
                       Expanded(
-                        child: Text(r.newName ?? '؟ ${r.pdfName}',
-                            style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+                        child: Text(
+                          r.newName ?? '؟ ${r.pdfName}',
+                          style: const TextStyle(
+                            fontWeight: FontWeight.bold,
+                            fontSize: 16,
+                          ),
+                        ),
                       ),
                       const SizedBox(width: 8),
                       _statusChip(context, st),
                     ],
                   ),
                   const SizedBox(height: 4),
-                  w.Text('${_l(context, 'الملف الأصلي', 'Original file')}: ${r.pdfName}',
-                      style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant)),
+                  w.Text(
+                    '${_l(context, 'الملف الأصلي', 'Original file')}: ${r.pdfName}',
+                    style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                  ),
                 ],
               ),
             ),
           ),
-          section(_l(context, 'الأرقام', 'Numbers'), [
-            ...numbers,
-            if (r.detail.isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.only(top: 6),
-                child: Text(r.detail, style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant)),
+          // 2) الخلاصة: التلات أرقام + جملة واحدة
+          Card(
+            margin: const EdgeInsets.only(bottom: 8),
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      big(
+                        _l(context, 'العدد الفعلي', 'Actual'),
+                        r.pending ? '—' : '${r.count}',
+                        Colors.blue,
+                      ),
+                      const SizedBox(width: 8),
+                      big(
+                        _l(context, 'الباتش', 'Batch'),
+                        bt == null ? '—' : '$bt',
+                        Colors.blueGrey,
+                      ),
+                      const SizedBox(width: 8),
+                      big(
+                        _l(context, 'الفرق', 'Difference'),
+                        r.pending || bd == null ? '—' : _diffText(context, bd),
+                        diffCol,
+                        size: 15,
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  w.Text(plain, style: const TextStyle(fontSize: 14)),
+                ],
               ),
-          ]),
-          section(_l(context, 'ربط الباتش', 'Batch link'), [
+            ),
+          ),
+          // 3) القرار
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Column(
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: _bigVerdict(
+                        context,
+                        Icons.check_circle_outline,
+                        _l(context, 'صح ✓', 'OK ✓'),
+                        Colors.green,
+                        !can
+                            ? null
+                            : () {
+                                HapticFeedback.lightImpact();
+                                widget.onVerdict(1);
+                                setState(() {});
+                              },
+                        selected: r.verdict > 0,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: _bigVerdict(
+                        context,
+                        Icons.highlight_off,
+                        _l(context, 'غلط ✗', 'Wrong ✗'),
+                        Colors.red,
+                        !can
+                            ? null
+                            : () {
+                                HapticFeedback.lightImpact();
+                                widget.onVerdict(-1);
+                                setState(() {});
+                              },
+                        selected: r.verdict < 0,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Wrap(
+                  alignment: WrapAlignment.center,
+                  spacing: 10,
+                  runSpacing: 10,
+                  children: [
+                    _bigAct(
+                      Icons.picture_as_pdf,
+                      _l(context, 'فتح الملف', 'Open file'),
+                      widget.onOpenPdf,
+                    ),
+                    if (r.verdict != 0)
+                      _bigAct(
+                        Icons.undo,
+                        _l(context, 'إلغاء العلامة', 'Clear mark'),
+                        !can
+                            ? null
+                            : () {
+                                widget.onVerdict(0);
+                                setState(() {});
+                              },
+                      ),
+                    _bigAct(
+                      Icons.refresh,
+                      _l(context, 'إعادة العد', 'Recount'),
+                      !can
+                          ? null
+                          : () {
+                              widget.onRecount();
+                              setState(() {});
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(
+                                  content: w.Text(
+                                    _l(
+                                      context,
+                                      'اتعلّم للعد. ارجع واضغط "فحص إيصالات الدفع".',
+                                      'Marked for counting. Go back and tap "Scan payment receipts".',
+                                    ),
+                                  ),
+                                ),
+                              );
+                            },
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          // 4) اللي محتاج انتباه (لو فيه)
+          if (attention.isNotEmpty) ...[
+            Padding(
+              padding: const EdgeInsets.fromLTRB(4, 4, 4, 6),
+              child: w.Text(
+                _l(context, 'محتاج انتباه', 'Needs attention'),
+                style: const TextStyle(
+                  fontWeight: FontWeight.bold,
+                  fontSize: 15,
+                ),
+              ),
+            ),
+            for (final k in attention) noteCard(k),
+          ],
+          // 5) معلومات للمعرفة بس (زي الإيصال المكرر)
+          if (infos.isNotEmpty) ...[
+            Padding(
+              padding: const EdgeInsets.fromLTRB(4, 4, 4, 6),
+              child: w.Text(
+                _l(context, 'للمعرفة بس', 'For information'),
+                style: const TextStyle(
+                  fontWeight: FontWeight.bold,
+                  fontSize: 15,
+                ),
+              ),
+            ),
+            for (final k in infos) noteCard(k),
+          ],
+          if (kinds.isEmpty)
+            Container(
+              margin: const EdgeInsets.only(bottom: 8),
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: _tintBg(context, Colors.green, soft: true),
+                border: Border.all(color: _tintBorder(context, Colors.green)),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: w.Text(
+                _l(context, 'مفيش ملاحظات ✓', 'No notes ✓'),
+                style: TextStyle(
+                  fontWeight: FontWeight.bold,
+                  color: _tintFg(context, Colors.green),
+                ),
+              ),
+            ),
+          // 6) الباتش اليدوي
+          section(_l(context, 'تعديل الباتش', 'Edit batch'), [
             TextField(
               controller: r.ctl,
               keyboardType: TextInputType.number,
               decoration: InputDecoration(
                 isDense: true,
-                labelText: _l(context, 'عدد معاملات الباتش (بيتقري من التقفيل، اكتب رقم لو عايز تغيّره)',
-                    'Batch transaction count (read from closing; type a number to override)'),
+                labelText: _l(
+                  context,
+                  'عدد معاملات الباتش (بيتقري من التقفيل، اكتب رقم لو عايز تغيّره)',
+                  'Batch transaction count (read from closing; type a number to override)',
+                ),
                 hintText: _batchAutoOf(r)?.toString(),
               ),
               onChanged: (_) {
@@ -9341,109 +17922,180 @@ class _ReceiptReportPageState extends State<ReceiptReportPage> {
                 setState(() {});
               },
             ),
-            const SizedBox(height: 8),
-            if (bd == null || bt == null)
-              w.Text(
-                  _l(context, 'مفيش عدد باتش اتقرا من التقفيل لماكينة دي. اكتبه هنا علشان نقارنه بالعدد الفعلي.',
-                      'No batch count was read from closing for this machine. Enter it here to compare with the actual count.'),
-                  style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant))
-            else
-              Container(
-                padding: const EdgeInsets.all(10),
-                decoration: BoxDecoration(
-                  color: _tintBg(context, r.verdict > 0 ? Colors.green : _diffColor(bd), soft: true),
-                  border: Border.all(color: _tintBorder(context, r.verdict > 0 ? Colors.green : _diffColor(bd))),
-                  borderRadius: BorderRadius.circular(10),
+            if (bt != null && _batchIsAuto(r))
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: w.Text(
+                  _l(
+                    context,
+                    'الباتش ده اتقرا تلقائي من التقفيل.',
+                    'This batch was read automatically from closing/system.',
+                  ),
+                  style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
                 ),
-                child: Column(
-                  children: [
-                    kv(_l(context, 'الباتش', 'Batch'),
-                        '$bt${_batchIsAuto(r) ? _l(context, ' (من التقفيل)', ' (from closing)') : ''}'),
-                    kv(_l(context, 'الفعلي', 'Actual'), '${r.count}'),
-                    kv(
-                        _l(context, 'الفرق', 'Difference'),
-                        '${_diffText(context, bd)}${r.verdict > 0 && bd != 0 ? _l(context, ' • راجعته يدوي: صح ✓', ' • manually reviewed: OK ✓') : ''}',
-                        color: _tintFg(context, r.verdict > 0 ? Colors.green : _diffColor(bd))),
-                  ],
+              ),
+            if (r.softWarn)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: w.Text(
+                  _l(
+                    context,
+                    '⚠️ فرق بسيط (أقل من $kSoftGap إيصالات) - سليم ومش محتاج مراجعة',
+                    '⚠️ Small difference (under $kSoftGap receipts) - OK, no review needed',
+                  ),
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.bold,
+                  ),
                 ),
               ),
           ]),
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 12),
-            child: Wrap(
-              alignment: WrapAlignment.center,
-              spacing: 6,
-              runSpacing: 6,
-              children: [
-                _mini(Icons.picture_as_pdf, _l(context, 'فتح الملف', 'Open file'), widget.onOpenPdf, filled: true),
-                _mini(Icons.check, _l(context, 'صح ✓', 'OK ✓'), !can ? null : () { widget.onVerdict(1); setState(() {}); }),
-                _mini(Icons.close, _l(context, 'غلط ✗', 'Wrong ✗'), !can ? null : () { widget.onVerdict(-1); setState(() {}); }),
-                if (r.verdict != 0)
-                  _mini(Icons.undo, _l(context, 'إلغاء العلامة', 'Clear mark'), !can ? null : () { widget.onVerdict(0); setState(() {}); }),
-                _mini(Icons.refresh, _l(context, 'إعادة العد', 'Recount'), !can ? null : () {
-                  widget.onRecount();
-                  setState(() {});
-                  ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: w.Text(_l(context, 'اتعلّم للعد. ارجع واضغط "بدء العد".', 'Marked for counting. Go back and tap "Start counting".'))));
-                }),
-              ],
-            ),
-          ),
-          section(_l(context, 'الملاحظات', 'Notes'), [
-            if (kinds.isEmpty)
-              Container(
-                padding: const EdgeInsets.all(10),
-                decoration: BoxDecoration(
-                  color: _tintBg(context, Colors.green, soft: true),
-                  border: Border.all(color: _tintBorder(context, Colors.green)),
-                  borderRadius: BorderRadius.circular(10),
-                ),
-                child: w.Text(_l(context, 'مفيش ملاحظات ✓', 'No notes ✓'),
-                    style: TextStyle(fontWeight: FontWeight.bold, color: _tintFg(context, Colors.green))),
-              ),
-            for (final k in kinds)
-              Builder(builder: (context) {
-                final MaterialColor col = k.sev == 2 ? Colors.red : (k.sev == 1 ? Colors.orange : Colors.blue);
-                final sevLabel = k.sev == 2
-                    ? _l(context, 'لازم تراجع', 'Must review')
-                    : (k.sev == 1 ? _l(context, 'انتبه', 'Heads up') : _l(context, 'معلومة', 'Info'));
-                return Container(
-                  margin: const EdgeInsets.only(bottom: 8),
-                  padding: const EdgeInsets.all(10),
-                  decoration: BoxDecoration(
-                    color: _tintBg(context, col, soft: true),
-                    border: Border.all(color: _tintBorder(context, col)),
-                    borderRadius: BorderRadius.circular(10),
+          // مقارنة المبالغ بمبلغ الباتش
+          if (!r.pending && r.amtRead > 0)
+            Builder(
+              builder: (context) {
+                final ba = r.orderNum == null
+                    ? null
+                    : batchAmtByNum[r.orderNum!];
+                final all = r.amtRead >= r.count && r.count > 0;
+                final diff = ba == null ? null : ba - r.amtSum;
+                final okAmt = diff != null && diff.abs() < 0.005;
+                return section(_l(context, 'مقارنة المبالغ', 'Amount check'), [
+                  kv(
+                    _l(context, 'مبالغ اتقرت بوضوح', 'Amounts read clearly'),
+                    '${r.amtRead} / ${r.count}',
                   ),
+                  kv(
+                    _l(context, 'مجموعها', 'Their sum'),
+                    r.amtSum.toStringAsFixed(2),
+                  ),
+                  if (ba != null)
+                    kv(
+                      _l(context, 'مبلغ الباتش', 'Batch amount'),
+                      ba.toStringAsFixed(2),
+                    ),
+                  if (diff != null)
+                    kv(
+                      _l(context, 'الفرق', 'Difference'),
+                      okAmt
+                          ? _l(context, 'مطابق ✓', 'Match ✓')
+                          : diff.toStringAsFixed(2),
+                      color: okAmt
+                          ? _tone(context, Colors.green)
+                          : (all
+                                ? _tone(context, Colors.red)
+                                : _tone(context, kReviewTone)),
+                    ),
+                  w.Text(
+                    ba == null
+                        ? _l(
+                            context,
+                            'مفيش مبلغ باتش مؤكد للماكينة دي للمقارنة.',
+                            'No confirmed batch amount for this machine to compare.',
+                          )
+                        : (all
+                              ? (okAmt
+                                    ? _l(
+                                        context,
+                                        'كل المبالغ اتقرت والمجموع مطابق للباتش.',
+                                        'All amounts were read and the sum matches the batch.',
+                                      )
+                                    : _l(
+                                        context,
+                                        'كل المبالغ اتقرت والمجموع مختلف: غالباً إيصال ناقص أو زيادة بقيمة الفرق.',
+                                        'All amounts were read but the sum differs: likely a missing or extra receipt worth the difference.',
+                                      ))
+                              : _l(
+                                  context,
+                                  'مبالغ كتير ما اتقراتش، فالفرق هنا مش دليل. المبلغ اللي ما اتقراش = ${diff!.toStringAsFixed(2)} لو كل الإيصالات موجودة.',
+                                  'Some amounts were not read, so the difference is not proof. Unread amounts would total ${diff!.toStringAsFixed(2)} if all receipts are present.',
+                                )),
+                    style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                  ),
+                ]);
+              },
+            ),
+          // العدد لكل صفحة
+          if (r.pageCounts.isNotEmpty)
+            section(_l(context, 'العدد لكل صفحة', 'Count per page'), [
+              for (final e in r.pageCounts.entries)
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 2),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Row(
-                        children: [
-                          Icon(k.icon, size: 20, color: _tintFg(context, col)),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: w.Text(_l(context, k.titleAr, k.titleEn),
-                                style: TextStyle(fontWeight: FontWeight.bold, color: _tintFg(context, col))),
-                          ),
-                          w.Text(sevLabel, style: TextStyle(fontSize: 11, color: _tintFg(context, col))),
-                        ],
-                      ),
-                      const SizedBox(height: 6),
-                      w.Text(_l(context, k.whyAr, k.whyEn), style: const TextStyle(fontSize: 13)),
-                      const SizedBox(height: 6),
-                      for (final n in groups[k.key]!)
-                        Padding(
-                          padding: const EdgeInsets.only(bottom: 2),
-                          child: Text('• $n', style: const TextStyle(fontSize: 12)),
+                      w.Text(
+                        _l(
+                              context,
+                              'صفحة رقم ${e.key} العدد ${e.value}',
+                              'Page ${e.key} count ${e.value}',
+                            ) +
+                            (r.pageWarn.contains(e.key) ? '  ⚠️' : ''),
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: r.pageWarn.contains(e.key)
+                              ? FontWeight.bold
+                              : FontWeight.normal,
+                          color: r.pageWarn.contains(e.key)
+                              ? kReviewTone
+                              : null,
                         ),
-                      const SizedBox(height: 6),
-                      w.Text('${_l(context, 'تعمل إيه؟', 'What to do')}: ${_l(context, k.fixAr, k.fixEn)}',
-                          style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold)),
+                      ),
+                      if (r.pageNote[e.key] != null)
+                        w.Text(
+                          r.pageNote[e.key]!,
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: cs.onSurfaceVariant,
+                          ),
+                        ),
                     ],
                   ),
-                );
-              }),
-          ]),
+                ),
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: w.Text(
+                  _l(
+                    context,
+                    'المجموع: ${r.count}${r.pageWarn.isEmpty ? '' : '  •  ⚠️ = طرق العد اختلفت في الصفحة دي'}',
+                    'Total: ${r.count}${r.pageWarn.isEmpty ? '' : '  •  ⚠️ = counting methods disagreed on this page'}',
+                  ),
+                  style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                ),
+              ),
+            ]),
+          // 7) تفاصيل فنية: مقفولة افتراضياً
+          Card(
+            margin: const EdgeInsets.only(bottom: 8),
+            child: Theme(
+              data: Theme.of(context)
+                  .copyWith(dividerColor: Colors.transparent),
+              child: ExpansionTile(
+                title: w.Text(
+                  _l(context, 'تفاصيل فنية', 'Technical details'),
+                  style: const TextStyle(
+                    fontWeight: FontWeight.bold,
+                    fontSize: 14,
+                  ),
+                ),
+                childrenPadding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+                children: [
+                  ...numbers,
+                  if (r.detail.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 6),
+                      child: Text(
+                        r.detail,
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
           const SizedBox(height: 16),
         ],
       ),
@@ -9481,42 +18133,76 @@ class _MachinesReportPageState extends State<MachinesReportPage> {
     final pend = all.where((r) => r.pending).length;
     final linked = counted.where((r) => _batchOf(r) != null).toList();
     final matched = linked.where((r) => _batchMatch(r) == true).length;
-    final diffs = linked.length - matched;
+    final softN = linked.where(_batchSoft).length;
+    final diffs = linked.length - matched - softN;
     final batchSum = linked.fold<int>(0, (a, r) => a + _batchOf(r)!);
     final actualSum = linked.fold<int>(0, (a, r) => a + r.count);
     final shown = all
-        .where((r) => filter == 0 || (filter == 1 && !r.ok) || (filter == 2 && _batchMatch(r) == false))
+        .where(
+          (r) =>
+              filter == 0 ||
+              (filter == 1 && !r.ok) ||
+              (filter == 2 && _batchMatch(r) == false && !_batchSoft(r)),
+        )
         .toList();
 
     Widget stat(String label, String value, MaterialColor c) => Container(
-          width: 108,
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
-          decoration: BoxDecoration(
-            color: _tintBg(context, c, soft: true),
-            border: Border.all(color: _tintBorder(context, c)),
-            borderRadius: BorderRadius.circular(10),
+      width: 108,
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
+      decoration: BoxDecoration(
+        color: _tintBg(context, c, soft: true),
+        border: Border.all(color: _tintBorder(context, c)),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Column(
+        children: [
+          w.Text(
+            value,
+            style: TextStyle(
+              fontSize: 20,
+              fontWeight: FontWeight.bold,
+              color: _tintFg(context, c),
+            ),
           ),
-          child: Column(
-            children: [
-              w.Text(value, style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: _tintFg(context, c))),
-              const SizedBox(height: 2),
-              w.Text(label,
-                  textAlign: TextAlign.center, style: TextStyle(fontSize: 11, color: _tintFg(context, c))),
-            ],
+          const SizedBox(height: 2),
+          w.Text(
+            label,
+            textAlign: TextAlign.center,
+            style: TextStyle(fontSize: 11, color: _tintFg(context, c)),
           ),
-        );
+        ],
+      ),
+    );
     Widget kv(String k, String v, {Color? color}) => Padding(
-          padding: const EdgeInsets.symmetric(vertical: 3),
-          child: Row(
-            children: [
-              Expanded(child: w.Text(k, style: TextStyle(fontSize: 13, color: cs.onSurfaceVariant))),
-              w.Text(v, style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: color)),
-            ],
+      padding: const EdgeInsets.symmetric(vertical: 3),
+      child: Row(
+        children: [
+          Expanded(
+            child: w.Text(
+              k,
+              style: TextStyle(fontSize: 13, color: cs.onSurfaceVariant),
+            ),
           ),
-        );
+          w.Text(
+            v,
+            style: TextStyle(
+              fontSize: 14,
+              fontWeight: FontWeight.bold,
+              color: color,
+            ),
+          ),
+        ],
+      ),
+    );
 
     return Scaffold(
-      appBar: AppBar(title: w.Text(_l(context, 'تقرير إيصالات الدفع', 'Payment receipts report'))),
+      appBar: AppBar(
+        toolbarHeight: 54,
+        title: w.Text(
+          _l(context, 'تقرير إيصالات الدفع', 'Payment receipts report'),
+        ),
+        actions: const [HeaderButtons()],
+      ),
       body: ListView(
         padding: const EdgeInsets.all(8),
         children: [
@@ -9524,12 +18210,32 @@ class _MachinesReportPageState extends State<MachinesReportPage> {
             spacing: 8,
             runSpacing: 8,
             children: [
-              stat(_l(context, 'إجمالي المعاملات', 'Total transactions'), '$totalTx', Colors.blue),
-              stat(_l(context, 'ملفات', 'Files'), '${all.length}', Colors.blueGrey),
-              stat(_l(context, 'اتعدّت', 'Counted'), '${counted.length}', Colors.green),
-              stat(_l(context, 'محتاج مراجعة', 'Need review'), '$reviewN', reviewN > 0 ? Colors.orange : Colors.green),
+              stat(
+                _l(context, 'إجمالي المعاملات', 'Total transactions'),
+                '$totalTx',
+                Colors.blue,
+              ),
+              stat(
+                _l(context, 'ملفات', 'Files'),
+                '${all.length}',
+                Colors.blueGrey,
+              ),
+              stat(
+                _l(context, 'اتعدّت', 'Counted'),
+                '${counted.length}',
+                Colors.green,
+              ),
+              stat(
+                _l(context, 'محتاج مراجعة', 'Need review'),
+                '$reviewN',
+                reviewN > 0 ? kReviewTone : Colors.green,
+              ),
               stat(_l(context, 'مستبعد', 'Excluded'), '$excl', Colors.grey),
-              stat(_l(context, 'لسه ما اتعدّتش', 'Not counted'), '$pend', pend > 0 ? Colors.amber : Colors.green),
+              stat(
+                _l(context, 'لسه ما اتعدّتش', 'Not counted'),
+                '$pend',
+                pend > 0 ? Colors.amber : Colors.green,
+              ),
             ],
           ),
           const SizedBox(height: 8),
@@ -9540,23 +18246,64 @@ class _MachinesReportPageState extends State<MachinesReportPage> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  w.Text(_l(context, 'ربط الباتش', 'Batch link'),
-                      style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
+                  w.Text(
+                    _l(context, 'ربط الباتش', 'Batch link'),
+                    style: const TextStyle(
+                      fontWeight: FontWeight.bold,
+                      fontSize: 15,
+                    ),
+                  ),
                   const SizedBox(height: 6),
                   if (linked.isEmpty)
                     w.Text(
-                        _l(context, 'عدد الباتش بيتقري تلقائي من إيصالات تاب التقفيل. لو ما ظهرش اكتبه في خانة "الصح" أو في تقرير الإيصال.',
-                            'The batch count is read automatically from the closing tab receipts. If it is missing, type it in the "Correct" field or in the receipt report.'),
-                        style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant))
+                      _l(
+                        context,
+                        'عدد الباتش بيتقري تلقائي من إيصالات تاب التقفيل. لو ما ظهرش اكتبه في خانة "الصح" أو في تقرير الإيصال.',
+                        'The batch count is read automatically from the closing tab receipts. If it is missing, type it in the "Correct" field or in the receipt report.',
+                      ),
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: cs.onSurfaceVariant,
+                      ),
+                    )
                   else ...[
-                    kv(_l(context, 'ماكينات مربوطة', 'Linked machines'), '${linked.length} / ${counted.length}'),
-                    kv(_l(context, 'مطابقة', 'Matching'), '$matched', color: Colors.green),
-                    kv(_l(context, 'فيها فرق', 'With a difference'), '$diffs',
-                        color: diffs > 0 ? Colors.red : Colors.green),
-                    kv(_l(context, 'إجمالي الباتشات', 'Batch total'), '$batchSum'),
-                    kv(_l(context, 'إجمالي الفعلي', 'Actual total'), '$actualSum'),
-                    kv(_l(context, 'صافي الفرق', 'Net difference'), _diffText(context, batchSum - actualSum),
-                        color: _tintFg(context, _diffColor(batchSum - actualSum))),
+                    kv(
+                      _l(context, 'ماكينات مربوطة', 'Linked machines'),
+                      '${linked.length} / ${counted.length}',
+                    ),
+                    kv(
+                      _l(context, 'مطابقة', 'Matching'),
+                      '$matched',
+                      color: Colors.green,
+                    ),
+                    kv(
+                      _l(context, 'فيها فرق', 'With a difference'),
+                      '$diffs',
+                      color: diffs > 0 ? Colors.red : Colors.green,
+                    ),
+                    if (softN > 0)
+                      kv(
+                        _l(
+                          context,
+                          'فرق بسيط (أقل من $kSoftGap) ⚠️',
+                          'Small difference (under $kSoftGap) ⚠️',
+                        ),
+                        '$softN',
+                        color: Colors.amber,
+                      ),
+                    kv(
+                      _l(context, 'إجمالي الباتشات', 'Batch total'),
+                      '$batchSum',
+                    ),
+                    kv(
+                      _l(context, 'إجمالي الفعلي', 'Actual total'),
+                      '$actualSum',
+                    ),
+                    kv(
+                      _l(context, 'صافي الفرق', 'Net difference'),
+                      _diffText(context, batchSum - actualSum),
+                      color: _tintFg(context, _diffColor(batchSum - actualSum)),
+                    ),
                   ],
                 ],
               ),
@@ -9572,8 +18319,9 @@ class _MachinesReportPageState extends State<MachinesReportPage> {
                 borderRadius: BorderRadius.circular(8),
               ),
               child: w.Text(
-                  '⚠️ ${_l(context, 'ماكينات ما وصلش ملفها', 'Machines with no file')} (${widget.missing.length}): ${widget.missing.join(' ، ')}',
-                  style: const TextStyle(fontSize: 13)),
+                '⚠️ ${_l(context, 'ماكينات ما وصلش ملفها', 'Machines with no file')} (${widget.missing.length}): ${widget.missing.join(' ، ')}',
+                style: const TextStyle(fontSize: 13),
+              ),
             ),
           ],
           const SizedBox(height: 8),
@@ -9583,10 +18331,20 @@ class _MachinesReportPageState extends State<MachinesReportPage> {
               for (final o in [
                 [0, _l(context, 'الكل', 'All')],
                 [1, _l(context, 'مراجعة ($reviewN)', 'Review ($reviewN)')],
-                [2, _l(context, 'فروق الباتش ($diffs)', 'Batch differences ($diffs)')],
+                [
+                  2,
+                  _l(
+                    context,
+                    'فروق الباتش ($diffs)',
+                    'Batch differences ($diffs)',
+                  ),
+                ],
               ])
                 ChoiceChip(
-                  label: w.Text(o[1] as String, style: const TextStyle(fontSize: 13)),
+                  label: w.Text(
+                    o[1] as String,
+                    style: const TextStyle(fontSize: 13),
+                  ),
                   visualDensity: VisualDensity.compact,
                   selected: filter == o[0],
                   onSelected: (_) => setState(() => filter = o[0] as int),
@@ -9603,7 +18361,10 @@ class _MachinesReportPageState extends State<MachinesReportPage> {
                   await widget.openReport(r);
                   if (mounted) setState(() {});
                 },
-                title: Text(r.newName ?? '؟ ${r.pdfName}', style: const TextStyle(fontWeight: FontWeight.bold)),
+                title: Text(
+                  r.newName ?? '؟ ${r.pdfName}',
+                  style: const TextStyle(fontWeight: FontWeight.bold),
+                ),
                 subtitle: w.Text(_mSummary(context, r)),
                 trailing: _statusChip(context, _statusOf(r)),
               ),
@@ -9611,7 +18372,15 @@ class _MachinesReportPageState extends State<MachinesReportPage> {
           if (shown.isEmpty)
             Padding(
               padding: const EdgeInsets.all(16),
-              child: Center(child: w.Text(_l(context, 'مفيش ملفات في الفلتر ده.', 'No files in this filter.'))),
+              child: Center(
+                child: w.Text(
+                  _l(
+                    context,
+                    'مفيش ملفات في الفلتر ده.',
+                    'No files in this filter.',
+                  ),
+                ),
+              ),
             ),
           const SizedBox(height: 16),
         ],
@@ -9620,220 +18389,8 @@ class _MachinesReportPageState extends State<MachinesReportPage> {
   }
 }
 
-// ───────── سجل الفحص التلقائي + فتح الإيصال من الإشعار ─────────
-final ValueNotifier<String?> openReqG = ValueNotifier<String?>(null);
-String _lastOpenP = '';
-DateTime _lastOpenAt = DateTime(2000);
-
-// طلب فتح إيصال معين (من الإشعار أو من السجل): "home|مفتاح" أو "mach|مفتاح"
-void requestOpenG(String payload) {
-  final now = DateTime.now();
-  if (payload == _lastOpenP && now.difference(_lastOpenAt).inSeconds < 3) return; // منع التكرار
-  _lastOpenP = payload;
-  _lastOpenAt = now;
-  openReqG.value = '$payload#${now.microsecondsSinceEpoch}';
-}
-
-String? openKeyOf(String? v, String prefix) {
-  if (v == null || !v.startsWith(prefix)) return null;
-  final h = v.lastIndexOf('#');
-  return v.substring(prefix.length, h > prefix.length ? h : v.length);
-}
-
-class AutoLogEntry {
-  final DateTime t;
-  final String tab; // home | mach
-  final String title;
-  final String text;
-  final bool bad;
-  final String? payload;
-  AutoLogEntry(this.t, this.tab, this.title, this.text, this.bad, this.payload);
-  Map<String, dynamic> toJson() =>
-      {'t': t.millisecondsSinceEpoch, 'tab': tab, 'title': title, 'text': text, 'bad': bad, 'p': payload};
-  static AutoLogEntry fromJson(Map<String, dynamic> j) => AutoLogEntry(
-      DateTime.fromMillisecondsSinceEpoch((j['t'] as num).toInt()),
-      (j['tab'] ?? 'home') as String,
-      (j['title'] ?? '') as String,
-      (j['text'] ?? '') as String,
-      j['bad'] == true,
-      j['p'] as String?);
-}
-
-final List<AutoLogEntry> autoLogG = <AutoLogEntry>[];
-bool _autoLogLoaded = false;
-String get _autoLogPath => '$baseDir/auto_log.json';
-
-void loadAutoLog() {
-  if (_autoLogLoaded) return;
-  _autoLogLoaded = true;
-  try {
-    final f = File(_autoLogPath);
-    if (!f.existsSync()) return;
-    final l = jsonDecode(f.readAsStringSync());
-    if (l is List) {
-      for (final e in l) {
-        if (e is Map) autoLogG.add(AutoLogEntry.fromJson(Map<String, dynamic>.from(e)));
-      }
-    }
-  } catch (_) {}
-}
-
-void _saveAutoLog() {
-  try {
-    Directory(baseDir).createSync(recursive: true);
-    File(_autoLogPath).writeAsStringSync(jsonEncode(autoLogG.map((e) => e.toJson()).toList()));
-  } catch (_) {}
-}
-
-// بيسجّل الإشعار في السجل وبيبعته لشريط التليفون (بصوت واهتزاز لو فيه مشكلة، وهادي لو تمام)
-Future<void> postAutoNotify(
-    {required String tab, required String title, required String text, required bool bad, String? openKey}) async {
-  loadAutoLog();
-  final payload = openKey == null ? null : '$tab|$openKey';
-  autoLogG.insert(0, AutoLogEntry(DateTime.now(), tab, title, text, bad, payload));
-  while (autoLogG.length > 300) {
-    autoLogG.removeLast();
-  }
-  _saveAutoLog();
-  try {
-    await _chan.invokeMethod('notify', {
-      'title': tr(title),
-      'text': tr(text),
-      'alert': bad,
-      if (payload != null) 'open': payload,
-    });
-  } catch (_) {}
-}
-
-void showAutoLog(BuildContext context) {
-  Navigator.of(context).push(MaterialPageRoute(builder: (_) => const AutoLogPage()));
-}
-
-class AutoLogPage extends StatefulWidget {
-  const AutoLogPage({super.key});
-
-  @override
-  State<AutoLogPage> createState() => _AutoLogPageState();
-}
-
-class _AutoLogPageState extends State<AutoLogPage> {
-  bool onlyBad = false;
-
-  @override
-  void initState() {
-    super.initState();
-    loadAutoLog();
-  }
-
-  static String _hm(DateTime t) => '${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}';
-
-  @override
-  Widget build(BuildContext context) {
-    final now = DateTime.now();
-    bool today(DateTime a) => a.year == now.year && a.month == now.month && a.day == now.day;
-    final list = autoLogG.where((e) => !onlyBad || e.bad).toList();
-    final todayAll = autoLogG.where((e) => today(e.t)).toList();
-    final todayBad = todayAll.where((e) => e.bad).length;
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('سجل الفحص التلقائي'),
-        actions: [
-          IconButton(
-            tooltip: tr('مسح السجل'),
-            icon: const Icon(Icons.delete_outline),
-            onPressed: autoLogG.isEmpty
-                ? null
-                : () async {
-                    final ok = await showDialog<bool>(
-                      context: context,
-                      builder: (c) => AlertDialog(
-                        title: const Text('مسح السجل؟'),
-                        actions: [
-                          TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('لأ')),
-                          TextButton(onPressed: () => Navigator.pop(c, true), child: const Text('مسح')),
-                        ],
-                      ),
-                    );
-                    if (ok == true) {
-                      autoLogG.clear();
-                      _saveAutoLog();
-                      if (mounted) setState(() {});
-                    }
-                  },
-          ),
-        ],
-      ),
-      body: Column(
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 10, 12, 4),
-            child: Row(
-              children: [
-                Expanded(child: w.Text(tr('النهارده: ${todayAll.length} إشعار • $todayBad فيهم مشاكل'))),
-                FilterChip(
-                  label: const Text('مشاكل بس'),
-                  selected: onlyBad,
-                  onSelected: (v) => setState(() => onlyBad = v),
-                ),
-              ],
-            ),
-          ),
-          Expanded(
-            child: list.isEmpty
-                ? const Center(child: Text('مفيش إشعارات لسه.'))
-                : ListView.separated(
-                    itemCount: list.length,
-                    separatorBuilder: (_, __) => const Divider(height: 1),
-                    itemBuilder: (c, i) {
-                      final e = list[i];
-                      final d = today(e.t) ? '' : '${e.t.day}/${e.t.month}  ';
-                      return ListTile(
-                        leading: Icon(e.bad ? Icons.warning_amber : Icons.check_circle,
-                            color: e.bad ? Colors.orange : Colors.green),
-                        title: w.Text(tr(e.title), maxLines: 2, overflow: TextOverflow.ellipsis),
-                        subtitle: w.Text('$d${_hm(e.t)} • ${tr(e.tab == 'mach' ? 'إيصالات الدفع' : 'التقفيل')}\n${tr(e.text)}'),
-                        isThreeLine: true,
-                        trailing: e.payload != null ? const Icon(Icons.chevron_left) : null,
-                        onTap: e.payload == null
-                            ? null
-                            : () {
-                                Navigator.of(context).pop();
-                                requestOpenG(e.payload!);
-                              },
-                      );
-                    },
-                  ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-// لو إذن الإشعارات مقفول: مفيش إشعار هيظهر وانت برا التطبيق. بنقولك وبنفتحلك الإعدادات
-Future<void> ensureNotifPerm(BuildContext context) async {
-  try {
-    var st = await Permission.notification.status;
-    if (!st.isGranted) st = await Permission.notification.request();
-    if (st.isGranted) return;
-  } catch (_) {
-    return;
-  }
-  if (!context.mounted) return;
-  ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-    content: w.Text(tr('الإشعارات مقفولة للتطبيق، فمش هيجيلك إشعار النتيجة وانت برا التطبيق. فعّلها من الإعدادات.')),
-    duration: const Duration(seconds: 12),
-    action: SnackBarAction(
-        label: tr('الإعدادات'),
-        onPressed: () {
-          openAppSettings();
-        }),
-  ));
-}
-
 class ClosingReportPage extends StatefulWidget {
   final List<ReceiptItem> items;
-  final List<SysTotal> sysReads;
   final List<int> missing;
   final List<String> warnings;
   final String Function(ReceiptItem) subtitleOf;
@@ -9841,7 +18398,6 @@ class ClosingReportPage extends StatefulWidget {
   const ClosingReportPage({
     super.key,
     required this.items,
-    required this.sysReads,
     required this.missing,
     required this.warnings,
     required this.subtitleOf,
@@ -9858,76 +18414,49 @@ class _ClosingReportPageState extends State<ClosingReportPage> {
     AppSettings.of(context);
     final cs = Theme.of(context).colorScheme;
     final items = widget.items;
-    final counted = items.where((e) => !e.userExcluded && !e.ignoredDoc && e.ign != 'drop' && e.amount > 0).toList();
+    final counted = items
+        .where(
+          (e) =>
+              !e.userExcluded &&
+              !e.ignoredDoc &&
+              e.ign != 'drop' &&
+              e.amount > 0,
+        )
+        .toList();
     final total = counted.fold<double>(0, (a, e) => a + e.amount);
     final review = items.where((e) => e.needsReview).toList();
 
-    // أحدث صورة سيستم لكل (ترمنل + تاريخ)، ومقارنتها بمجموع باتشات الماكينة
-    final best = <String, SysTotal>{};
-    for (final s in widget.sysReads) {
-      if (s.tid == null || s.amount == null) continue;
-      final k = '${s.tid}|${s.date ?? ''}';
-      final p = best[k];
-      if (p == null || s.printed.compareTo(p.printed) > 0) best[k] = s;
-    }
-    final sysList = best.values.toList()
-      ..sort((a, b) => (terminals[tidAlias[a.tid] ?? a.tid]?.orderNum ?? 999).compareTo(terminals[tidAlias[b.tid] ?? b.tid]?.orderNum ?? 999));
-    var sysDiffs = 0;
-    final sysRows = <Widget>[];
-    for (final s in sysList) {
-      final t = terminals[tidAlias[s.tid] ?? s.tid];
-      final nm = t != null ? 'ماكينة ${t.orderNum} - ${t.unitName}' : 'ترمنل ${s.tid}';
-      var tot = 0.0;
-      var n = 0;
-      if (t != null) {
-        for (final x in counted) {
-          if (x.counts && x.orderNum == t.orderNum) {
-            tot += x.amount;
-            n++;
-          }
-        }
-      }
-      final diff = round2(tot - s.amount!);
-      final okMatch = diff == 0;
-      if (!okMatch) sysDiffs++;
-      sysRows.add(Padding(
-        padding: const EdgeInsets.symmetric(vertical: 3),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Expanded(
-              child: w.Text(
-                  '$nm${s.date != null ? ' (${s.date})' : ''}\n${_fmtMoney(s.amount!)} ج.م${n > 1 ? ' • مجموع $n باتشات' : ''}${s.txn != null ? '\nإيصالات إلكترونية: ${s.txn}${s.txnAll != null && s.txnAll != s.txn ? ' (إجمالي العمليات ${s.txnAll})' : ''}' : ''}',
-                  style: const TextStyle(fontSize: 13)),
-            ),
-            w.Text(okMatch ? '✅ مطابق' : '⚠️ فرق ${diff > 0 ? '+' : ''}${diff.toStringAsFixed(2)}',
-                style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.bold,
-                    color: _tintFg(context, okMatch ? Colors.green : Colors.orange))),
-          ],
-        ),
-      ));
-    }
 
     Widget stat(String label, String value, MaterialColor c) => Container(
-          width: 108,
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
-          decoration: BoxDecoration(
-            color: _tintBg(context, c, soft: true),
-            border: Border.all(color: _tintBorder(context, c)),
-            borderRadius: BorderRadius.circular(10),
+      width: 108,
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
+      decoration: BoxDecoration(
+        color: _tintBg(context, c, soft: true),
+        border: Border.all(color: _tintBorder(context, c)),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Column(
+        children: [
+          w.Text(
+            value,
+            style: TextStyle(
+              fontSize: 18,
+              fontWeight: FontWeight.bold,
+              color: _tintFg(context, c),
+            ),
           ),
-          child: Column(
-            children: [
-              w.Text(value, style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: _tintFg(context, c))),
-              const SizedBox(height: 2),
-              w.Text(label, textAlign: TextAlign.center, style: TextStyle(fontSize: 11, color: _tintFg(context, c))),
-            ],
+          const SizedBox(height: 2),
+          w.Text(
+            label,
+            textAlign: TextAlign.center,
+            style: TextStyle(fontSize: 11, color: _tintFg(context, c)),
           ),
-        );
+        ],
+      ),
+    );
 
-    Widget box(MaterialColor c, List<Widget> kids, {bool soft = false}) => Container(
+    Widget box(MaterialColor c, List<Widget> kids, {bool soft = false}) =>
+        Container(
           margin: const EdgeInsets.only(top: 8),
           padding: const EdgeInsets.all(10),
           decoration: BoxDecoration(
@@ -9935,108 +18464,158 @@ class _ClosingReportPageState extends State<ClosingReportPage> {
             border: Border.all(color: _tintBorder(context, c)),
             borderRadius: BorderRadius.circular(8),
           ),
-          child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: kids),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: kids,
+          ),
         );
 
     return DefaultTabController(
-      length: 2,
+      length: 3,
       child: Scaffold(
-      appBar: AppBar(
-        title: w.Text(_l(context, 'تقرير التقفيل', 'Closing report')),
-        bottom: TabBar(tabs: [
-          Tab(text: _l(context, 'ملخص', 'Summary')),
-          Tab(text: '${_l(context, 'مراجعة', 'Review')} (${review.length + widget.warnings.length})'),
-        ]),
-      ),
-      body: TabBarView(children: [
-        ListView(
-        padding: const EdgeInsets.all(8),
-        children: [
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              stat(_l(context, 'إيصالات', 'Receipts'), '${counted.length}', Colors.blue),
-              stat(_l(context, 'الإجمالي', 'Total'), total.toStringAsFixed(2), Colors.green),
-              stat(_l(context, 'ناقص', 'Missing'), '${widget.missing.length}',
-                  widget.missing.isNotEmpty ? Colors.amber : Colors.green),
-              stat(_l(context, 'مراجعة', 'Review'), '${review.length}',
-                  review.isNotEmpty ? Colors.orange : Colors.green),
-              stat(_l(context, 'مبالغ السيستم', 'System amounts'), '${sysList.length}', Colors.blueGrey),
-              stat(_l(context, 'فروق السيستم', 'System differences'), '$sysDiffs',
-                  sysDiffs > 0 ? Colors.red : Colors.green),
+        appBar: AppBar(
+          toolbarHeight: 54,
+          title: w.Text(_l(context, 'تقرير التقفيل', 'Closing report')),
+          actions: const [HeaderButtons()],
+          bottom: TabBar(
+            tabs: [
+              Tab(text: _l(context, 'ملخص', 'Summary')),
+              Tab(
+                text:
+                    '${_l(context, 'مراجعة', 'Review')} (${review.length + widget.warnings.length})',
+              ),
+              Tab(text: _l(context, 'مطابقة 3×1', '3-in-1')),
             ],
           ),
-          if (sysList.isNotEmpty)
-            box(Colors.blue, [
-              w.Text('🖥️ ${_l(context, 'مبالغ السيستم', 'System amounts')} (${sysList.length})',
-                  style: const TextStyle(fontWeight: FontWeight.bold)),
-              const SizedBox(height: 4),
-              ...sysRows,
-            ], soft: true),
-          if (widget.missing.isNotEmpty)
-            box(Colors.amber, [
-              w.Text('⚠️ ${_l(context, 'ماكينات ناقصة', 'Missing machines')} (${widget.missing.length} ${_l(context, 'من', 'of')} ${terminals.length}):',
-                  style: TextStyle(fontWeight: FontWeight.bold, color: _tintFg(context, Colors.amber))),
-              const SizedBox(height: 4),
-              w.Text(
-                  widget.missing
-                      .map((n) {
-                        final tid = numToTid[n];
-                        return '$n (${tid == null ? '' : terminals[tid]?.unitName ?? ''})';
-                      })
-                      .join(' ، '),
-                  style: const TextStyle(fontSize: 13)),
-            ]),
-          const SizedBox(height: 16),
-        ],
-      ),
-      ListView(
-        padding: const EdgeInsets.all(8),
-        children: [
-          if (widget.warnings.isNotEmpty)
-            box(Colors.orange, [
-              w.Text('${_l(context, 'ملاحظات للمراجعة', 'Notes for review')} (${widget.warnings.length}):',
-                  style: const TextStyle(fontWeight: FontWeight.bold)),
-              const SizedBox(height: 4),
-              for (final x in widget.warnings)
-                Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 2),
-                  child: w.Text('• $x', style: const TextStyle(fontSize: 12)),
+        ),
+        body: TabBarView(
+          children: [
+            ListView(
+              padding: const EdgeInsets.all(8),
+              children: [
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    stat(
+                      _l(context, 'إيصالات', 'Receipts'),
+                      '${counted.length}',
+                      Colors.blue,
+                    ),
+                    stat(
+                      _l(context, 'الإجمالي', 'Total'),
+                      total.toStringAsFixed(2),
+                      Colors.green,
+                    ),
+                    stat(
+                      _l(context, 'ناقص', 'Missing'),
+                      '${widget.missing.length}',
+                      widget.missing.isNotEmpty ? Colors.amber : Colors.green,
+                    ),
+                    stat(
+                      _l(context, 'مراجعة', 'Review'),
+                      '${review.length}',
+                      review.isNotEmpty ? kReviewTone : Colors.green,
+                    ),
+                  ],
                 ),
-            ], soft: true),
-          const SizedBox(height: 10),
-          w.Text('${_l(context, 'إيصالات محتاجة مراجعة', 'Receipts needing review')} (${review.length})',
-              style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
-          const SizedBox(height: 4),
-          if (review.isEmpty)
-            Padding(
-              padding: const EdgeInsets.all(12),
-              child: Center(
-                  child: w.Text(_l(context, 'مفيش إيصالات محتاجة مراجعة.', 'No receipts need review.'),
-                      style: TextStyle(color: cs.onSurfaceVariant))),
+                if (widget.missing.isNotEmpty)
+                  box(Colors.amber, [
+                    w.Text(
+                      '⚠️ ${_l(context, 'ماكينات ناقصة', 'Missing machines')} (${widget.missing.length} ${_l(context, 'من', 'of')} ${expectedMachineNums().length}):',
+                      style: TextStyle(
+                        fontWeight: FontWeight.bold,
+                        color: _tintFg(context, Colors.amber),
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    w.Text(
+                      widget.missing
+                          .map((n) {
+                            final tid = numToTid[n];
+                            return '$n (${tid == null ? '' : terminals[tid]?.unitName ?? ''})';
+                          })
+                          .join(' ، '),
+                      style: const TextStyle(fontSize: 13),
+                    ),
+                  ]),
+                const SizedBox(height: 16),
+              ],
             ),
-          for (final it in review)
-            Card(
-              margin: const EdgeInsets.symmetric(vertical: 2),
-              child: ListTile(
-                onTap: () async {
-                  await widget.onOpen(it);
-                  if (mounted) setState(() {});
-                },
-                leading: Icon(Icons.warning_amber, color: _tintBorder(context, Colors.orange)),
-                title: w.Text(
-                    it.ignoredDoc || it.ign == 'drop'
-                        ? 'مستند متجاهل - ${baseName(it.path)}'
-                        : 'ماكينة ${it.orderNum ?? '؟'} - ${it.unitName ?? 'وحدة غير معروفة'}',
-                    style: const TextStyle(fontWeight: FontWeight.bold)),
-                subtitle: w.Text(widget.subtitleOf(it), style: const TextStyle(fontSize: 12)),
-              ),
+            ListView(
+              padding: const EdgeInsets.all(8),
+              children: [
+                if (widget.warnings.isNotEmpty)
+                  box(kReviewTone, [
+                    w.Text(
+                      '${_l(context, 'ملاحظات للمراجعة', 'Notes for review')} (${widget.warnings.length}):',
+                      style: const TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                    const SizedBox(height: 4),
+                    for (final x in widget.warnings)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 2),
+                        child: w.Text(
+                          '• $x',
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                      ),
+                  ], soft: true),
+                const SizedBox(height: 10),
+                w.Text(
+                  '${_l(context, 'إيصالات محتاجة مراجعة', 'Receipts needing review')} (${review.length})',
+                  style: const TextStyle(
+                    fontWeight: FontWeight.bold,
+                    fontSize: 15,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                if (review.isEmpty)
+                  Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: Center(
+                      child: w.Text(
+                        _l(
+                          context,
+                          'مفيش إيصالات محتاجة مراجعة.',
+                          'No receipts need review.',
+                        ),
+                        style: TextStyle(color: cs.onSurfaceVariant),
+                      ),
+                    ),
+                  ),
+                for (final it in review)
+                  Card(
+                    margin: const EdgeInsets.symmetric(vertical: 2),
+                    child: ListTile(
+                      onTap: () async {
+                        await widget.onOpen(it);
+                        if (mounted) setState(() {});
+                      },
+                      leading: Icon(
+                        Icons.warning_amber,
+                        color: _tintBorder(context, kReviewTone),
+                      ),
+                      title: w.Text(
+                        it.ignoredDoc || it.ign == 'drop'
+                            ? 'مستند متجاهل - ${baseName(it.path)}'
+                            : (it.orderNum != null
+                                  ? machineLabel(it.orderNum, it.unitName)
+                                  : (it.unitName ?? 'وحدة غير معروفة')),
+                        style: const TextStyle(fontWeight: FontWeight.bold),
+                      ),
+                      subtitle: w.Text(
+                        widget.subtitleOf(it),
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                    ),
+                  ),
+                const SizedBox(height: 16),
+              ],
             ),
-          const SizedBox(height: 16),
-        ],
-      ),
-      ]),
+            const _ReconcileBody(),
+          ],
+        ),
       ),
     );
   }
@@ -10049,17 +18628,23 @@ class MachinesPage extends StatefulWidget {
   State<MachinesPage> createState() => _MachinesPageState();
 }
 
-class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver {
+class _MachinesPageState extends State<MachinesPage>
+    with WidgetsBindingObserver {
   String? pdfDir; // null = مستندات واتساب (تلقائي)
   int days = 0;
   bool skipDone = true;
   bool reviewOnly = false;
-  bool namingDone = false; // التسمية خلصت (حتى لو العد لسه شغال): زرار الإرسال يتفعل
+  String _q = '';
+  int _sort = 0;
+  final TextEditingController _searchCtl = TextEditingController();
+  bool namingDone =
+      false; // التسمية خلصت (حتى لو العد لسه شغال): زرار الإرسال يتفعل
   bool busy = false;
   bool stopReq = false;
   bool settingsOpen = false;
   double progressValue = 0;
-  String status = 'اضغط "فحص وإعادة تسمية" لفحص إيصالات الدفع من مستندات واتساب.';
+  String status =
+      'اضغط "فحص إيصالات الدفع" لفحص إيصالات الدفع من مستندات واتساب.';
   final List<MResult> results = [];
   AppLifecycleState _life = AppLifecycleState.resumed;
   String destDir = loadMOut();
@@ -10072,11 +18657,17 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
   // ───── فحص تلقائي: بيراقب ملفات PDF الجديدة ويفحصها لوحده (زي التقفيل) ─────
   String _scanSig() {
     try {
-      final dirs = pdfDir != null ? [Directory(pdfDir!)] : findWhatsAppDocDirs();
+      final dirs = pdfDir != null
+          ? [Directory(pdfDir!)]
+          : findWhatsAppDocDirs();
       final now = DateTime.now();
       final cutoff = days < 0
           ? DateTime(2000)
-          : DateTime(now.year, now.month, now.day).subtract(Duration(days: days));
+          : DateTime(
+              now.year,
+              now.month,
+              now.day,
+            ).subtract(Duration(days: days));
       final have = results.map((r) => r.key).toSet();
       var n = 0, size = 0, latest = 0;
       for (final d in dirs) {
@@ -10087,7 +18678,10 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
           final fd = fileDate(e);
           if (fd.isBefore(cutoff)) continue;
           var isPdf = b.toLowerCase().trim().endsWith('.pdf');
-          if (!isPdf && !b.substring(b.lastIndexOf('.') + 1).contains(RegExp(r'[A-Za-z0-9]'))) {
+          if (!isPdf &&
+              !b
+                  .substring(b.lastIndexOf('.') + 1)
+                  .contains(RegExp(r'[A-Za-z0-9]'))) {
             isPdf = _hasPdfHeader(e);
           }
           if (!isPdf || _isAppReportName(b)) continue;
@@ -10108,27 +18702,93 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
   Future<void> _watchService(bool on) async {
     try {
       if (on) {
-        await _chan.invokeMethod('startKeepAlive', {'title': 'A2R POS', 'text': 'مراقبة الإيصالات الجديدة...'});
+        await _chan.invokeMethod('startKeepAlive', {
+          'title': kAppName,
+          'text': 'مراقبة الإيصالات الجديدة...',
+        });
       } else {
-        await _chan.invokeMethod('stopKeepAlive');
+        await stopKeepAliveSafe();
       }
     } catch (_) {}
   }
 
+  Timer? _dirBounceM;
+
+  void _onNativeDirChangeM() {
+    if (!mounted || !autoScan) return;
+    _lastDirSigM = '';
+    _autoTick();
+    _dirBounceM?.cancel();
+    _dirBounceM = Timer(const Duration(milliseconds: 1600), () {
+      _lastDirSigM = '';
+      _autoTick();
+    });
+  }
+
   void _startAuto() {
     _autoTimer?.cancel();
-    _autoTimer = Timer.periodic(const Duration(seconds: 15), (_) => _autoTick());
+    _dirBounceM?.cancel();
+    machDirChangedG = _onNativeDirChangeM;
+    final dirs = pdfDir != null
+        ? [pdfDir!]
+        : findWhatsAppDocDirs().map((d) => d.path).toList();
+    try {
+      _chan.invokeMethod('watchDirs', {'tag': 'mach', 'dirs': dirs});
+    } catch (_) {}
+    // مؤقت احتياطي كل 15 ثانية (المراقبة اللحظية عبر FileObserver في أندرويد)
+    _autoTimer = Timer.periodic(
+      const Duration(seconds: 15),
+      (_) => _autoTick(),
+    );
     _watchService(true);
   }
 
   void _stopAuto() {
     _autoTimer?.cancel();
     _autoTimer = null;
+    _dirBounceM?.cancel();
+    _dirBounceM = null;
+    machDirChangedG = null;
+    try {
+      _chan.invokeMethod('stopWatchDirs', {'tag': 'mach'});
+    } catch (_) {}
     _watchService(homeAutoG);
   }
 
+  String _lastDirSigM = '';
+  int _idleTicksM = 0;
+
+  String _dirSigM() {
+    try {
+      final dirs = pdfDir != null
+          ? [Directory(pdfDir!)]
+          : findWhatsAppDocDirs();
+      return dirs
+          .map(
+            (d) => '${d.path}:${d.statSync().modified.millisecondsSinceEpoch}',
+          )
+          .join('|');
+    } catch (_) {
+      return '';
+    }
+  }
+
   Future<void> _autoTick() async {
-    if (!mounted || !autoScan || busy || chainRunning || homeBusyG) return;
+    if (!mounted ||
+        !autoScan ||
+        busy ||
+        chainRunning ||
+        homeBusyG ||
+        quickBusyG)
+      return;
+    final ds = _dirSigM();
+    if (ds.isNotEmpty &&
+        ds == _lastDirSigM &&
+        _pendSig.isEmpty &&
+        ++_idleTicksM < 15)
+      return;
+    _idleTicksM = 0;
+    _lastDirSigM = ds;
     final sig = _scanSig();
     if (sig.isEmpty || sig == _doneSig) {
       _pendSig = '';
@@ -10139,98 +18799,7 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
       return;
     }
     _pendSig = '';
-    await _startCountAll(auto: true);
-  }
-
-  // ───── الفحص الخفيف: سطر نتيجة لكل ملف جديد + إشعار بيفتح تقرير الملف ─────
-  String? _machLine(MResult r) {
-    if (r.excluded) return null;
-    final name = r.newName ?? r.pdfName;
-    if (r.count < 0) return '⚠️ فشل عد الملف ($name) - افحصه بإيدك';
-    final label = r.orderNum != null ? 'ماكينة ${r.orderNum}' : name;
-    if (r.count == 0) return '⚠️ $label: مفيش إيصالات اتقرت في الملف';
-    final why = <String>[];
-    if (r.orderNum == null) {
-      why.add('الماكينة مش معروفة');
-    } else if (!r.idOk) {
-      why.add('الماكينة مش مؤكدة');
-    }
-    if (!r.cntOk) why.add('العدد مش مؤكد');
-    if (r.seqBad && !_sysCntMatch(r)) why.add('العدد مش مطابق لتسلسل الإيصالات');
-    final d = _batchDiff(r);
-    if (r.verdict == 0 && d != null && d != 0) {
-      why.add(d > 0 ? 'ناقص $d عن الباتش' : 'زيادة ${-d} عن الباتش');
-    }
-    final amt = r.amtRead > 0 ? ' • ${r.amtSum.toStringAsFixed(2)} ج.م' : '';
-    if (why.isEmpty) return '✅ $label: ${r.count} إيصال$amt';
-    return '⚠️ $label: ${r.count} إيصال$amt - ${why.join('، ')}';
-  }
-
-  Future<void> _autoNotifyMach(Map<String, int> before) async {
-    final lines = <String>[];
-    String? openKey;
-    var openBad = false;
-    for (final r in results) {
-      final old = before[r.key];
-      final isNew = old == null || (old < 0 && r.count >= 0);
-      if (!isNew) continue;
-      final l = _machLine(r);
-      if (l == null) continue;
-      lines.add(l);
-      final isBad = l.startsWith('⚠️');
-      if (openKey == null || (isBad && !openBad)) {
-        openKey = r.key;
-        openBad = isBad;
-      }
-    }
-    if (lines.isEmpty) return;
-    final text = lines.join('\n');
-    final bad = lines.any((l) => l.startsWith('⚠️'));
-    final now = DateTime.now();
-    final hm = '${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}';
-    if (mounted && !busy) {
-      setState(() => status = 'آخر فحص تلقائي ($hm):\n$text');
-    }
-    if (mounted && _life == AppLifecycleState.resumed) {
-      try {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: w.Text(tr(text)),
-          duration: Duration(seconds: bad ? 8 : 4),
-        ));
-      } catch (_) {}
-    }
-    await postAutoNotify(
-      tab: 'mach',
-      title: '${bad ? '⚠️' : '✅'} A2R POS - إيصالات الدفع${lines.length > 1 ? ' (${lines.length} ملفات)' : ''}',
-      text: text,
-      bad: bad,
-      openKey: openKey,
-    );
-  }
-
-  void _onOpenReqMach() {
-    final key = openKeyOf(openReqG.value, 'mach|');
-    if (key != null) _openByKeyMach(key, 0);
-  }
-
-  // بيفتح تقرير الملف اللي جه عنه الإشعار (لو الفحص لسه شغال بيستنى يخلص)
-  Future<void> _openByKeyMach(String key, int tries) async {
-    if (!mounted) return;
-    MResult? r;
-    for (final e in results) {
-      if (e.key == key) {
-        r = e;
-        break;
-      }
-    }
-    if (r == null || busy) {
-      if (tries < 15) {
-        await Future.delayed(const Duration(milliseconds: 600));
-        return _openByKeyMach(key, tries + 1);
-      }
-      return;
-    }
-    await openReport(r);
+    await _liteCount();
   }
 
   Future<void> _setAuto(bool v) async {
@@ -10240,29 +18809,141 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
     cfg['autoScanM'] = v;
     _writeCfg(cfg);
     if (v) {
-      _doneSig = '';
-      _startAuto();
-      if (mounted) await ensureNotifPerm(context);
+      await ensureNotifPerm(context);
+      try {
+        final st = await Permission.manageExternalStorage.status;
+        if (!st.isGranted) await Permission.manageExternalStorage.request();
+      } catch (_) {}
       await askBatteryExempt();
+      if (!mounted || !autoScan) return;
+      _doneSig =
+          _scanSig(); // الملفات الموجودة دلوقتي مش هتتفحص تلقائي، الجديد بس
+      _pendSig = '';
+      _startAuto();
+      setState(
+        () => status = 'الفحص التلقائي الخفيف شغال: أي PDF جديد هيتعدّ لوحده وهيجيلك إشعار بالنتيجة.',
+      );
     } else {
       _stopAuto();
     }
   }
 
-  // ⚡ عدّ متوازي (تجريبي): نفس العد بالظبط بس بيقرا صفحتين مع بعض. لو طلع مش دقيق نمسحه (دي + كتلة par في _countOneFast + الزرار)
-  bool _parCount = false;
+  // ───── الفحص الخفيف: بيعدّ الملفات الجديدة بس (تسمية + عدّ) ويبعتلك إشعار، من غير ما يلمس القديم ───────
+  List<MResult> _liteNew = <MResult>[];
 
-  Future<void> _startCountParallel() async {
-    if (busy) return;
-    _parCount = true;
+  Future<void> _liteCount() async {
+    if (quickBusyG || busy) return;
+    quickBusyG = true;
+    _liteNew = <MResult>[];
+    _doneSig = _scanSig();
     try {
-      await _startCountAll();
+      await start(count: true, lite: true);
+    } catch (e) {
+      _dbg('LITE_M_FAIL $e');
     } finally {
-      _parCount = false;
+      quickBusyG = false;
     }
+    if (!mounted || !autoScan) return;
+    final lines = <String>[];
+    String? openKey;
+    var openBad = false;
+    for (final r in _liteNew) {
+      final l = _liteLine(r);
+      if (l != null) {
+        lines.add(l);
+        final isBad = l.startsWith('⚠️');
+        if (openKey == null || (isBad && !openBad)) {
+          openKey = r.key;
+          openBad = isBad;
+        }
+      }
+    }
+    if (lines.isNotEmpty) await _liteNotify(lines, openKey: openKey);
   }
 
-  // نفس زرار "فحص وتسمية وعد": تسمية + عدّ كل الإيصالات (والتلقائي بيفحص الجديد بس)
+  String? _liteLine(MResult r) {
+    if (r.excluded) return null;
+    final nm = r.newName ?? r.pdfName;
+    final why = <String>[];
+    if (r.pending) why.add('لسه ما اتعدّش');
+    if (!r.ok) why.addAll(r.notes.take(2));
+    final d = _batchDiff(r);
+    if (d != null && d != 0) {
+      why.add(
+        d > 0
+            ? 'ناقص $d عن عدد معاملات الباتش'
+            : 'زيادة ${-d} عن عدد معاملات الباتش',
+      );
+    }
+    if (r.softWarn && why.isEmpty) why.add('فرق بسيط عن المتوقع - راجعه');
+    if (!r.ok && why.isEmpty)
+      why.add(r.seqBad ? 'العدد مختلف عن تسلسل الإيصالات' : 'محتاج مراجعة');
+    final cnt = r.count >= 0 ? '${r.count} إيصال' : '';
+    if (why.isEmpty) return '✅ $nm: $cnt';
+    return '⚠️ $nm${cnt.isEmpty ? '' : ' ($cnt)'}: ${why.join('، ')}';
+  }
+
+  Future<void> _liteNotify(List<String> lines, {String? openKey}) async {
+    final text = lines.join('\n');
+    final bad = lines.any((l) => l.startsWith('⚠️'));
+    // داخل التطبيق: SnackBar لو التطبيق ظاهر، وإشعار التليفون دايماً (ظاهر أو لأ)
+    if (mounted && _life == AppLifecycleState.resumed) {
+      try {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: w.Text(tr(text)),
+            duration: Duration(seconds: bad ? 8 : 4),
+          ),
+        );
+      } catch (_) {}
+    }
+    await postAutoNotify(
+      tab: 'mach',
+      title:
+          '${bad ? '⚠️' : '✅'} A2R POS - فحص إيصالات الدفع${lines.length > 1 ? ' (${lines.length} ملفات)' : ''}',
+      text: text,
+      bad: bad,
+      openKey: openKey,
+    );
+  }
+
+  // نفس زرار "فحص إيصالات الدفع": تسمية + عدّ كل الإيصالات (والتلقائي بيفحص الجديد بس)
+  List<MResult> _visibleResults() {
+    var l = results.where((r) => !reviewOnly || !r.ok).toList();
+    final q = _q.trim().toLowerCase();
+    if (q.isNotEmpty) {
+      l = l
+          .where(
+            (r) => [
+              r.newName ?? '',
+              r.pdfName,
+              '${r.orderNum ?? ''}',
+            ].any((t) => t.toLowerCase().contains(q)),
+          )
+          .toList();
+    }
+    switch (_sort) {
+      case 1:
+        _stableSort<MResult>(
+          l,
+          (a, b) => (a.orderNum ?? 999).compareTo(b.orderNum ?? 999),
+        );
+        break;
+      case 2:
+        _stableSort<MResult>(
+          l,
+          (a, b) => (_batchDiff(b)?.abs() ?? -1).compareTo(
+            _batchDiff(a)?.abs() ?? -1,
+          ),
+        );
+        break;
+      case 3:
+        _stableSort<MResult>(l, (a, b) => b.count.compareTo(a.count));
+        break;
+    }
+    return l;
+  }
+
   Future<void> _startCountAll({bool auto = false}) async {
     _doneSig = _scanSig();
     if (!auto) {
@@ -10274,13 +18955,16 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
         }
       }
     }
-    await start(count: true, auto: auto);
+    await start(count: true);
   }
 
   // ملخص العد (نفس رسالة "اكتمل العد")
   String _countLine() {
     final pend = results.where((r) => r.pending).length;
-    final total = results.fold<int>(0, (a, r) => a + (r.count > 0 && !r.excluded ? r.count : 0));
+    final total = results.fold<int>(
+      0,
+      (a, r) => a + (r.count > 0 && !r.excluded ? r.count : 0),
+    );
     final named = results.where((r) => r.newName != null && !r.excluded).length;
     return '${results.length} ملف، $named اتسمّى، إجمالي $total إيصال${pend > 0 ? ' (فاضل $pend لسه)' : ''}';
   }
@@ -10290,38 +18974,63 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     pdfDir = loadPdfDir();
-    autoScan = _readCfg()['autoScanM'] == true;
+    // v97: الفحص التلقائي بيفضل على آخر حالة انت سبته عليها، وما بيتقفلش غير بإيدك
+    final cfgM = _readCfg();
+    autoScan = cfgM['autoScanM'] == true;
     machAutoG = autoScan;
     machRunG = () => _startCountAll();
     machSumG = _countLine;
-    if (autoScan) _startAuto();
+    openReqG.addListener(_onOpenReqM);
     days = sharedDays.value;
     sharedDays.addListener(_syncDays);
     wipeSignal.addListener(_onWipe);
+    settingsResetSignal.addListener(_onSettingsReset);
     closingTxn.addListener(_onClosing);
-    registryRev.addListener(_onRegistry);
-    openReqG.addListener(_onOpenReqMach);
     results.addAll(loadMState());
     results.sort(_cmpM);
     final pend = results.where((r) => r.pending).length;
     if (results.isNotEmpty) {
       status = pend > 0
-          ? 'فيه $pend ملف لسه ما اتعدّش. اضغط \"بدء العد\" لما تحب.'
+          ? 'فيه $pend ملف لسه ما اتعدّش. اضغط \"فحص إيصالات الدفع\" لما تحب.'
           : 'آخر نتيجة: ${results.length} ملف.';
+    }
+    if (autoScan) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _resumeAuto());
+    }
+  }
+
+  // v97: رجوع الفحص التلقائي بعد فتح التطبيق (نفس اللي بيحصل لما تفعّله، من غير ما نسأل عن أذونات تاني)
+  Future<void> _resumeAuto() async {
+    if (!mounted || !autoScan) return;
+    final miss = await autoPermMissing();
+    if (!mounted || !autoScan) return;
+    _doneSig = _scanSig(); // زي التفعيل بالظبط: الجديد بس هو اللي يتعدّ تلقائي
+    _pendSig = '';
+    _startAuto();
+    if (miss.isNotEmpty) {
+      setState(
+        () => status =
+            '⚠️ الفحص التلقائي لسه مفعّل، بس ناقصه: ${miss.join(' و ')}. افتحه من إعدادات التليفون علشان يشتغل صح.',
+      );
     }
   }
 
   @override
   void dispose() {
     _autoTimer?.cancel();
+    _dirBounceM?.cancel();
+    machDirChangedG = null;
+    try {
+      _chan.invokeMethod('stopWatchDirs', {'tag': 'mach'});
+    } catch (_) {}
     machRunG = null;
     machSumG = null;
     machAutoG = false;
+    openReqG.removeListener(_onOpenReqM);
     sharedDays.removeListener(_syncDays);
     wipeSignal.removeListener(_onWipe);
+    settingsResetSignal.removeListener(_onSettingsReset);
     closingTxn.removeListener(_onClosing);
-    registryRev.removeListener(_onRegistry);
-    openReqG.removeListener(_onOpenReqMach);
     WidgetsBinding.instance.removeObserver(this);
     for (final r in results) {
       r.ctl.dispose();
@@ -10340,6 +19049,17 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
     setState(() => days = sharedDays.value);
   }
 
+  // "رجّع كل الإعدادات للافتراضي": الفولدرات والفترة والفحص التلقائي
+  void _onSettingsReset() {
+    if (!mounted) return;
+    if (autoScan) _setAuto(false);
+    setState(() {
+      pdfDir = null;
+      destDir = defaultMDest;
+      days = 0;
+    });
+  }
+
   void _onWipe() {
     if (!mounted) return;
     for (final r in results) {
@@ -10350,26 +19070,7 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
       progressValue = 0;
       namingDone = false;
       reviewOnly = false;
-      status = 'تم مسح كل حاجة. اضغط "فحص وإعادة تسمية" لبدء يوم جديد.';
-    });
-  }
-
-  // اتعدّلت الماكينات من الشاشة: أرقام الملفات تتحدّث من الـ Terminal ID (الأسماء اللي اتنسخت قبل كده بتتحدث في الفحص الجاي)
-  void _onRegistry() {
-    if (!mounted || busy) return;
-    var stale = 0;
-    for (final r in results) {
-      final t = r.tidUsed;
-      final info = t == null ? null : terminals[t];
-      if (info == null) continue;
-      if (r.orderNum != info.orderNum) stale++;
-      r.orderNum = info.orderNum;
-    }
-    saveMState(results);
-    setState(() {
-      if (stale > 0) {
-        status = '$status\n⚠️ $stale ملف أرقام ماكينته اتغيرت: اضغط "فحص" علشان الأسماء تتحدث.';
-      }
+      status = 'تم مسح كل حاجة. اضغط "فحص إيصالات الدفع" لبدء يوم جديد.';
     });
   }
 
@@ -10377,21 +19078,47 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
     if (mounted) setState(() {});
   }
 
+  void _onOpenReqM() {
+    final key = openKeyOf(openReqG.value, 'mach|');
+    if (key != null) _openByKeyM(key, 0);
+  }
+
+  Future<void> _openByKeyM(String key, int tries) async {
+    if (!mounted) return;
+    MResult? it;
+    for (final r in results) {
+      if (r.key == key) {
+        it = r;
+        break;
+      }
+    }
+    if (it == null || busy) {
+      if (tries < 15) {
+        await Future.delayed(const Duration(milliseconds: 600));
+        return _openByKeyM(key, tries + 1);
+      }
+      return;
+    }
+    await openPdf(it.openPath);
+  }
+
   Future<void> openPdf(String? path) async {
     if (path == null || !File(path).existsSync()) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('الملف مش موجود.')),
-      );
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('الملف مش موجود.')));
       return;
     }
     try {
-      final ok = await _chan.invokeMethod<bool>('openFile', {'path': path, 'mime': 'application/pdf'});
+      final ok = await _chan.invokeMethod<bool>('openFile', {
+        'path': path,
+        'mime': 'application/pdf',
+      });
       if (ok == true) return;
     } catch (_) {}
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('مفيش برنامج يفتح الـ PDF.')),
-    );
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(const SnackBar(content: Text('مفيش برنامج يفتح الـ PDF.')));
   }
 
   Future<void> pickDir() async {
@@ -10413,15 +19140,25 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
 
   Future<void> pickManualPdfs() async {
     try {
-      var paths = await pickFilesViaChooser(context,
-          mime: 'application/pdf', title: 'اختر تطبيق الملفات', prefKey: 'defPdf');
+      final paths = await pickFilesViaChooser(
+        context,
+        mime: 'application/pdf',
+        title: 'اختر تطبيق الملفات',
+        prefKey: 'defPdf',
+      );
       if (paths == null) {
-        final result = await FilePicker.pickFiles(type: FileType.custom, allowedExtensions: ['pdf']);
-        if (result.isNotEmpty) {
-          paths = result.map((f) => f.path).whereType<String>().toList();
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: w.Text(
+                'منتقي الملفات مش متاح في النسخة دي (الجزء الـ native ناقص).',
+              ),
+            ),
+          );
         }
+        return;
       }
-      if (paths != null && paths.isNotEmpty) await start(manualPaths: paths);
+      if (paths.isNotEmpty) await start(manualPaths: paths);
     } catch (e) {
       _dbg('pickManualPdfs error: $e');
     }
@@ -10470,17 +19207,38 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
     );
   }
 
-  // نقل PDF الإيصالات اللي اتفحصت واتسمّت وبقت تمام لفولدر أختاره من التليفون
+  // مسار الملف الفعلي للنقل: الملف المسمّى لو موجود، وإلا الأصلي (ملفات فيها مشكلة وما اتسمّتش)
+  String? _transferPathOf(MResult r) {
+    final op = r.openPath;
+    if (op != null && File(op).existsSync()) return op;
+    if (r.srcPath.isNotEmpty && File(r.srcPath).existsSync()) return r.srcPath;
+    return null;
+  }
+
+  // نقل كل ملفات الدفع (حتى اللي فيها مشكلة أو لسه متسمّتش) ما عدا المستبعد، لفولدر بتاريخ اليوم
   Future<void> transferGood() async {
-    final good = results
-        .where((r) => !r.excluded && r.newName != null && r.ok && r.openPath != null && File(r.openPath!).existsSync())
-        .toList();
-    final moved = await transferFilesViaPicker(context, good.map((r) => r.openPath!).toList());
-    if (moved == null || moved.isEmpty || !mounted) return;
-    for (final r in good) {
-      final np = moved[r.openPath];
-      if (np != null) r.openPath = np;
+    final items = <MResult, String>{};
+    for (final r in results) {
+      if (r.excluded) continue;
+      final p = _transferPathOf(r);
+      if (p != null) items[r] = p;
     }
+    // النسخ متاح بعد التسمية (حتى لو العد شغال)، والنقل بس بعد ما العد يخلص
+    final countDone = !busy && !results.any((r) => !r.excluded && r.pending);
+    final moved = await transferFilesViaPicker(
+      context,
+      items.values.toSet().toList(),
+      allowMove: countDone,
+    );
+    if (moved == null || moved.isEmpty || !mounted) return;
+    items.forEach((r, p) {
+      final np = moved[p];
+      if (np == null) return;
+      if (File(p).existsSync())
+        return; // نسخ: الأصل لسه موجود فالمسارات ما تتغيرش
+      if (r.srcPath == p) r.srcPath = np;
+      r.openPath = np;
+    });
     saveMState(results);
     setState(() {});
   }
@@ -10488,7 +19246,13 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
   // ───── المشاركة: كل الملفات مرة واحدة، أو ملف ملف ─────
   Future<void> shareAll() async {
     final files = results
-        .where((r) => !r.excluded && r.newName != null && r.openPath != null && File(r.openPath!).existsSync())
+        .where(
+          (r) =>
+              !r.excluded &&
+              r.newName != null &&
+              r.openPath != null &&
+              File(r.openPath!).existsSync(),
+        )
         .map((r) => XFile(r.openPath!, mimeType: 'application/pdf'))
         .toList();
     if (files.isEmpty) {
@@ -10497,10 +19261,12 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
       );
       return;
     }
-    if (!await confirmSend(context,
-        review: results.where((r) => !r.ok).length,
-        missing: missingMachines().length,
-        pending: results.where((r) => r.pending).length)) {
+    if (!await confirmSend(
+      context,
+      review: results.where((r) => !r.ok).length,
+      missing: missingMachines().length,
+      pending: results.where((r) => r.pending).length,
+    )) {
       return;
     }
     await Share.shareXFiles(files, text: 'إيصالات الدفع (${files.length} ملف)');
@@ -10515,7 +19281,8 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
     try {
       if (nv < 0 && !wasExcluded) {
         // مسح النسخة المتسمية بس (مش الأصلي أبداً)
-        if (op != null && op != r.srcPath && op.startsWith(destDir)) File(op).deleteSync();
+        if (op != null && op != r.srcPath && op.startsWith(destDir))
+          File(op).deleteSync();
       } else if (nv >= 0 && wasExcluded && r.newName != null) {
         final src = File(r.srcPath);
         if (op != null && op != r.srcPath && src.existsSync()) {
@@ -10531,15 +19298,18 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
     saveMState(results);
     setState(() {});
     // علّمته صح بس التطبيق مش عارف ماكينته: اسأل عليها وسمّيه وعدّه
-    if (nv > 0 && r.newName == null && r.tidUsed == null && !busy) assignMachine(r);
+    if (nv > 0 && r.newName == null && r.tidUsed == null && !busy)
+      assignMachine(r);
   }
 
   // تحديد الماكينة بإيدك لملف مش معروف: بيتسمّى وبيتعدّ وبيدخل في إيصالات اليوم
   Future<void> assignMachine(MResult r) async {
     if (busy) return;
     int? guess = r.orderNum;
-    guess ??= int.tryParse(RegExp(r'^\s*(\d{1,2})').firstMatch(r.pdfName)?.group(1) ?? '');
-    if (guess != null && !numToTid.containsKey(guess)) guess = null;
+    guess ??= int.tryParse(
+      RegExp(r'^\s*(\d{1,2})').firstMatch(r.pdfName)?.group(1) ?? '',
+    );
+    if (guess != null && (guess < 1 || guess > machineCount)) guess = null;
     int? sel = guess;
     final picked = await showDialog<int>(
       context: context,
@@ -10551,16 +19321,22 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
             value: sel,
             hint: const Text('اختار الماكينة'),
             items: [
-              for (final i in machineNums())
+              for (var i = 1; i <= machineCount; i++)
+                if (numToTid[i] != null)
                 DropdownMenuItem(
                   value: i,
-                  child: Text(machineLabel(i)),
+                  child: Text(
+                    'ماكينة $i - ${terminals[numToTid[i]]?.unitName ?? ''}${terminals[numToTid[i]]?.spare == true ? ' (احتياطي)' : ''}',
+                  ),
                 ),
             ],
             onChanged: (v) => setS(() => sel = v),
           ),
           actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('إلغاء'),
+            ),
             FilledButton(
               onPressed: sel == null ? null : () => Navigator.pop(ctx, sel),
               child: const Text('تمام'),
@@ -10586,7 +19362,9 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
       day ??= '${DateTime.now().day}';
       month ??= '${DateTime.now().month}';
     }
-    final srcF = File(r.srcPath).existsSync() ? File(r.srcPath) : File(r.openPath ?? r.srcPath);
+    final srcF = File(r.srcPath).existsSync()
+        ? File(r.srcPath)
+        : File(r.openPath ?? r.srcPath);
     try {
       await _applyName(r, srcF, tid, day, month);
     } catch (e) {
@@ -10600,7 +19378,10 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
     r.detail = '';
     saveMState(results);
     if (!mounted) return;
-    setState(() => status = 'اتسمّى ماكينة $picked. اضغط \"بدء العد\" لعدّ إيصالاته.');
+    setState(
+      () => status =
+          'اتسمّى ماكينة $picked. اضغط \"فحص إيصالات الدفع\" لعدّ إيصالاته.',
+    );
   }
 
   Future<void> markRestOk() async {
@@ -10612,8 +19393,14 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
         title: const Text('الباقي صح'),
         content: Text('هتعلّم ${list.length} ملف على إنهم صح؟'),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('لا')),
-          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('تمام')),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('لا'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('تمام'),
+          ),
         ],
       ),
     );
@@ -10628,13 +19415,13 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
   Future<void> shareOne(MResult r) async {
     final p = r.openPath;
     if (p == null || !File(p).existsSync()) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('الملف مش موجود.')),
-      );
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('الملف مش موجود.')));
       return;
     }
-    await Share.shareXFiles([XFile(p, mimeType: 'application/pdf')],
-        text: r.newName ?? r.pdfName);
+    await Share.shareXFiles([
+      XFile(p, mimeType: 'application/pdf'),
+    ], text: r.newName ?? r.pdfName);
   }
 
   Future<void> clearAll() async {
@@ -10642,16 +19429,26 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
       setState(() => status = 'مفيش حاجة للمسح.');
       return;
     }
-    final mine = results.where((r) => r.newName != null && r.openPath != null).toList();
+    final mine = results
+        .where((r) => r.newName != null && r.openPath != null)
+        .toList();
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('مسح الكل'),
-        content: Text('هيتمسح ${mine.length} ملف مسمّى من:\n$destDir\n\n'
-            'وهتتمسح نتيجة الفحص. (ملفات واتساب الأصلية مش هتتمس)'),
+        content: Text(
+          'هيتمسح ${mine.length} ملف مسمّى من:\n$destDir\n\n'
+          'وهتتمسح نتيجة الفحص. (ملفات واتساب الأصلية مش هتتمس)',
+        ),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')),
-          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('مسح')),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('إلغاء'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('مسح'),
+          ),
         ],
       ),
     );
@@ -10659,7 +19456,8 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
     var n = 0;
     for (final r in mine) {
       try {
-        if (r.openPath!.startsWith(destDir) || r.openPath!.startsWith(defaultMDest)) {
+        if (r.openPath!.startsWith(destDir) ||
+            r.openPath!.startsWith(defaultMDest)) {
           File(r.openPath!).deleteSync();
           n++;
         }
@@ -10674,69 +19472,115 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
   }
 
   // ───── التشغيل ─────
-  Future<void> start({bool resumeOnly = false, bool count = false, bool auto = false, List<String>? manualPaths}) async {
+  // lite = الفحص الخفيف: من غير أذونات ولا إبقاء الشاشة شغالة ولا تغيير نص الخدمة، ومبيعدّش غير الملفات الجديدة
+  Future<void> start({
+    bool resumeOnly = false,
+    bool count = false,
+    List<String>? manualPaths,
+    bool lite = false,
+  }) async {
     if (busy) return;
-    final perm = await Permission.manageExternalStorage.request();
-    if (!perm.isGranted) {
-      setState(() => status = 'لازم تسمح بالوصول لكل الملفات الأول.');
+    if (!lite) await waitQuickIdle(); // لو الفحص الخفيف شغال نستناه يخلص
+    final granted = lite
+        ? await Permission.manageExternalStorage.isGranted
+        : (await Permission.manageExternalStorage.request()).isGranted;
+    if (!granted) {
+      if (!lite)
+        setState(() => status = 'لازم تسمح بالوصول لكل الملفات الأول.');
       return;
     }
-    try {
-      await Permission.notification.request();
-    } catch (_) {}
-    try {
-      await _chan.invokeMethod(
-          'startKeepAlive', {'title': 'A2R POS', 'text': 'جاري فحص إيصالات الدفع...'});
-    } catch (_) {}
-    try {
-      await _chan.invokeMethod('keepScreenOn', {'on': true});
-    } catch (_) {}
+    if (!lite) {
+      try {
+        await Permission.notification.request();
+      } catch (_) {}
+      try {
+        await _chan.invokeMethod('startKeepAlive', {
+          'title': kAppName,
+          'text': 'جاري فحص إيصالات الدفع...',
+        });
+      } catch (_) {}
+      try {
+        await _chan.invokeMethod('keepScreenOn', {'on': true});
+      } catch (_) {}
+    }
     final sw = Stopwatch()..start();
-    // الفحص التلقائي الخفيف: نفتكر حالة كل ملف قبل الفحص علشان نبلّغ عن الجديد بس
-    final before = <String, int>{for (final r in results) r.key: r.count};
+    final logKind = chainRunning ? 'chain' : 'manual';
+    if (!lite) {
+      logScan(
+        tab: 'mach',
+        title: '▶ بدأ فحص إيصالات الدفع',
+        text: manualPaths != null
+            ? 'ملفات محددة يدوياً (${manualPaths.length})'
+            : (chainRunning ? 'ضمن الفحص الشامل' : ''),
+        kind: logKind,
+      );
+    }
     try {
-      await _run(resumeOnly, count, manualPaths: manualPaths);
+      await _run(resumeOnly, count, manualPaths: manualPaths, lite: lite);
     } finally {
       sw.stop();
-      if (mounted && sw.elapsed.inSeconds >= 1 && _isFinalScanStatus(status)) {
-        setState(() => status = '$status\n⏱ الوقت المستغرق: ${fmtElapsed(sw.elapsed)}');
+      if (!lite) {
+        try {
+          final first = status.split('\n').first;
+          if (status.startsWith('اتوقف')) {
+            logScan(
+              tab: 'mach',
+              title: '⏹ اتوقف فحص إيصالات الدفع',
+              text: '$first\n⏱ ${fmtElapsed(sw.elapsed)}',
+              kind: logKind,
+            );
+          } else {
+            final failedRun = first.startsWith('حصل خطأ');
+            logScan(
+              tab: 'mach',
+              title: '${failedRun ? '⚠️' : '✅'} انتهى فحص إيصالات الدفع',
+              text: '$first\n⏱ ${fmtElapsed(sw.elapsed)}',
+              bad: failedRun,
+              kind: logKind,
+            );
+          }
+        } catch (_) {}
       }
+
       if (autoScan) {
         await _watchService(true); // نفضل شغالين نراقب الملفات الجديدة
       } else if (!chainRunning) {
-        try {
-          await _chan.invokeMethod('stopKeepAlive');
-        } catch (_) {}
+        await stopKeepAliveSafe(); // ما نقفلش الخدمة لو تاب التقفيل فيه فحص تلقائي
       }
-      if (!chainRunning) {
+      if (!lite && !chainRunning) {
         try {
           await _chan.invokeMethod('keepScreenOn', {'on': false});
         } catch (_) {}
       }
-      if (auto && !chainRunning) {
-        try {
-          await _autoNotifyMach(before);
-        } catch (e) {
-          _dbg('MACH_LITE_FAIL $e');
-        }
+      if (mounted && _isFinalScanStatus(status)) {
+        setState(
+          () => status = '$status\n⏱ الوقت المستغرق: ${fmtElapsed(sw.elapsed)}',
+        );
       }
-      if (!auto && _life != AppLifecycleState.resumed && !chainRunning) {
-        final total = results.fold<int>(0, (a, r) => a + (r.count > 0 && !r.excluded ? r.count : 0));
+      if (!lite && !chainRunning) {
+        final total = results.fold<int>(
+          0,
+          (a, r) => a + (r.count > 0 && !r.excluded ? r.count : 0),
+        );
         try {
           await _chan.invokeMethod('notify', {
             'title': tr('A2R POS - انتهى فحص إيصالات الدفع'),
-            'text': tr('${results.length} ملف، $total إيصال • ⏱ ${fmtElapsed(sw.elapsed)}')
+            'text': tr(
+              '${results.length} ملف، $total إيصال • ⏱ ${fmtElapsed(sw.elapsed)}',
+            ),
           });
         } catch (_) {}
       }
     }
   }
 
-  Future<void> _run(bool resumeOnly, bool count, {List<String>? manualPaths}) async {
+  Future<void> _run(
+    bool resumeOnly,
+    bool count, {
+    List<String>? manualPaths,
+    bool lite = false,
+  }) async {
     await prepareDefaultFiles();
-    registryWarnings.clear();
-    regroupNewMachines();
-    _dbg('MACH start: ماكينات متسجلة=${terminals.length} | ربط التقفيل=${closingTxn.value}');
     setState(() {
       busy = true;
       stopReq = false;
@@ -10764,11 +19608,15 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
       // المرحلة 1 (سريعة): تعريف الوحدة وتسمية كل الملفات
       try {
         final lf = File('$baseDir/id_debug.txt');
-        if (!resumeOnly && lf.existsSync() && lf.lengthSync() > 300000) lf.deleteSync();
+        if (!resumeOnly && lf.existsSync() && lf.lengthSync() > 300000)
+          lf.deleteSync();
       } catch (_) {}
       _dbg('PHASE1 start resumeOnly=$resumeOnly');
       namingDone = resumeOnly;
+      final beforeKeys = results.map((r) => r.key).toSet();
       if (!resumeOnly) idle = await _identifyAll(rec, manualPaths: manualPaths);
+      if (lite)
+        _liteNew = results.where((r) => !beforeKeys.contains(r.key)).toList();
       _dbg('PHASE1 done');
       if (mounted) setState(() => namingDone = true);
 
@@ -10779,7 +19627,7 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
         _dbg('PHASE2 start');
         rec = TextRecognizer(script: TextRecognitionScript.latin);
         recClosed = false;
-        await _countAll(rec);
+        await _countAll(rec, only: lite ? _liteNew.toSet() : null);
         _dbg('PHASE2 done');
       }
       _flagDuplicates();
@@ -10790,6 +19638,7 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
     } finally {
       await closeRec();
       _curLabel = '';
+      _ocrCache.clear();
       try {
         Directory(mTmpDir).deleteSync(recursive: true);
       } catch (_) {}
@@ -10797,7 +19646,10 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
     results.sort(_cmpM);
     saveMState(results);
     final pend = results.where((r) => r.pending).length;
-    final total = results.fold<int>(0, (a, r) => a + (r.count > 0 && !r.excluded ? r.count : 0));
+    final total = results.fold<int>(
+      0,
+      (a, r) => a + (r.count > 0 && !r.excluded ? r.count : 0),
+    );
     final named = results.where((r) => r.newName != null && !r.excluded).length;
     if (!mounted) {
       busy = false;
@@ -10807,23 +19659,30 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
       busy = false;
       progressValue = 0;
       if (crashed != null) {
-        status = 'حصل خطأ أثناء الفحص ($crashed). اتحفظ اللي خلص، اضغط \"فحص وتسمية وعد\" وهيكمّل من مكانه.';
+        status =
+            'حصل خطأ أثناء الفحص ($crashed). اتحفظ اللي خلص، اضغط \"فحص إيصالات الدفع\" وهيكمّل من مكانه.';
       } else if (stopReq) {
-        status = 'اتوقف. فاضل $pend ملف لسه ما اتعدّش، اضغط "فحص" وهيكمّل من مكانه.';
+        status =
+            'اتوقف. فاضل $pend ملف لسه ما اتعدّش، اضغط "فحص إيصالات الدفع" وهيكمّل من مكانه.';
       } else if (results.isEmpty && idle != null) {
         status = idle;
       } else if (!count) {
-        status = 'تمت التسمية: ${results.length} ملف، $named اتسمّى واتنسخ.'
-            '${pend > 0 ? ' اضغط \"بدء العد\" لعدّ إيصالات $pend ملف.' : ''}';
+        status =
+            'تمت التسمية: ${results.length} ملف، $named اتسمّى واتنسخ.'
+            '${pend > 0 ? ' اضغط \"فحص إيصالات الدفع\" لعدّ إيصالات $pend ملف.' : ''}';
       } else {
-        status = 'اكتمل العد: ${results.length} ملف، $named اتسمّى، إجمالي $total إيصال.'
+        status =
+            'اكتمل العد: ${results.length} ملف، $named اتسمّى، إجمالي $total إيصال.'
             '${pend > 0 ? ' (فاضل $pend لسه)' : ''}';
       }
     });
   }
 
   // بيرجّع رسالة لو مفيش حاجة جديدة يفحصها
-  Future<String?> _identifyAll(TextRecognizer rec, {List<String>? manualPaths}) async {
+  Future<String?> _identifyAll(
+    TextRecognizer rec, {
+    List<String>? manualPaths,
+  }) async {
     final dirs = pdfDir != null ? [Directory(pdfDir!)] : findWhatsAppDocDirs();
     if (manualPaths != null) dirs.clear();
     final now = DateTime.now();
@@ -10835,17 +19694,23 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
     final pdfs = <File>[];
     var skipped = 0;
     for (final d in dirs) {
-      if (d.path == destDir || d.path == defaultMDest) continue; // ناتج التطبيق نفسه
+      if (d.path == destDir || d.path == defaultMDest)
+        continue; // ناتج التطبيق نفسه
       try {
         for (final e in d.listSync().whereType<File>()) {
           final n = baseName(e.path);
           final fd = fileDate(e);
           var isPdf = n.toLowerCase().trim().endsWith('.pdf');
-          if (!isPdf && !fd.isBefore(cutoff) && !n.substring(n.lastIndexOf('.') + 1).contains(RegExp(r'[A-Za-z0-9]'))) {
+          if (!isPdf &&
+              !fd.isBefore(cutoff) &&
+              !n
+                  .substring(n.lastIndexOf('.') + 1)
+                  .contains(RegExp(r'[A-Za-z0-9]'))) {
             isPdf = _hasPdfHeader(e); // ملفات واتساب DOC-... من غير امتداد
           }
           if (!isPdf) {
-            if (!fd.isBefore(cutoff)) _dbg('SKIP(مش PDF) $n  size=${e.lengthSync()}');
+            if (!fd.isBefore(cutoff))
+              _dbg('SKIP(مش PDF) $n  size=${e.lengthSync()}');
             continue;
           }
           // إخراج التقفيل بتاع التطبيق بس (نتيجة 5.11.pdf)، أي اسم تاني بيتفحص عادي
@@ -10871,7 +19736,8 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
     pdfs.sort((a, b) => baseName(a.path).compareTo(baseName(b.path)));
     if (manualPaths != null) pdfs.addAll(manualPaths.map((p) => File(p)));
     if (pdfs.isEmpty) {
-      if (dirs.isEmpty) return 'مش لاقي فولدر مستندات واتساب. اختار فولدر بإيدك.';
+      if (dirs.isEmpty)
+        return 'مش لاقي فولدر مستندات واتساب. اختار فولدر بإيدك.';
       return skipped > 0
           ? 'كل الملفات في الفترة دي اتفحصت قبل كده ($skipped ملف).'
           : 'مفيش ملفات PDF في الفترة دي.';
@@ -10881,9 +19747,14 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
     for (final pf in pdfs) {
       final pn = baseName(pf.path);
       final ps = pf.lengthSync();
-      for (final o in results.where((x) => x.key == '$pn:$ps' || x.srcPath == pf.path).toList()) {
+      for (final o
+          in results
+              .where((x) => x.key == '$pn:$ps' || x.srcPath == pf.path)
+              .toList()) {
         try {
-          if (o.newName != null && o.openPath != null && o.openPath != o.srcPath) {
+          if (o.newName != null &&
+              o.openPath != null &&
+              o.openPath != o.srcPath) {
             File(o.openPath!).deleteSync();
           }
         } catch (_) {}
@@ -10899,7 +19770,8 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
       // لو الملف ده اتفحص قبل كده وإحنا بنعيد: امسح الإدخال القديم ونسخته
       for (final o in results.where((x) => x.key == '$name:$size').toList()) {
         try {
-          if (o.newName != null && o.openPath != null) File(o.openPath!).deleteSync();
+          if (o.newName != null && o.openPath != null)
+            File(o.openPath!).deleteSync();
         } catch (_) {}
         o.ctl.dispose();
         results.remove(o);
@@ -10910,16 +19782,23 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
       setState(() => status = 'تعريف الملفات ${i + 1} / ${pdfs.length}: $name');
       try {
         await _identifyOne(r, f, rec);
+      } on ScanStopped {
+        r.ctl.dispose();
+        break; // الملف ده ما اتسجلش: هيتعرّف تاني في الفحص الجاي
       } catch (e, st) {
         r.idOk = false;
         r.idNotes.add('فشل التعريف: ${e.toString().split('\n').first}');
         final ss = st.toString();
-        _dbg('ERROR(تعريف) $name size=$size: $e\n${ss.substring(0, ss.length > 600 ? 600 : ss.length)}');
+        _dbg(
+          'ERROR(تعريف) $name size=$size: $e\n${ss.substring(0, ss.length > 600 ? 600 : ss.length)}',
+        );
       }
       r.openPath ??= f.path;
       results.add(r);
       saveMState(results);
-      _dbg('FILE ${i + 1}/${pdfs.length} done: $name  RSS=${ProcessInfo.currentRss ~/ 1048576}MB');
+      _dbg(
+        'FILE ${i + 1}/${pdfs.length} done: $name  RSS=${ProcessInfo.currentRss ~/ 1048576}MB',
+      );
       if (!mounted) return null;
       setState(() => progressValue = (i + 1) / pdfs.length);
     }
@@ -10933,18 +19812,74 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
   }
 
   // قراءة صفحات الـ PDF (لحد 6) وتصويت على Terminal ID، وبعدين مطابقتها باسم الملف الأصلي
-  Future<void> _identifyOne(MResult r, File f, TextRecognizer rec) async {
-    final bytes = await f.readAsBytes();
+  // ⚡ تعريف سريع من صور الصفحات (JPEG) جوه الـ PDF مباشرة: نفس الصور اللي العد السريع بيقراها، من غير تحويل.
+  // بيتقبل بس لو النتيجة قوية بنفس شرط الوقوف البدري بتاع الطريقة القديمة (Terminal ID واضح + يوم معقول)،
+  // غير كده بنرجع للطريقة القديمة (تحويل الصفحات) من الأول. القراءات بتتحفظ علشان العد ما يعيدهاش.
+  Future<(StringBuffer, Map<String, double>, MIdent)?> _identifyFromJpeg(
+    MResult r,
+    Uint8List bytes,
+    TextRecognizer rec,
+  ) async {
+    final A2RPdfPagePlan plan;
+    try {
+      plan = await _pdfPagePlanAsync(bytes);
+    } catch (_) {
+      return null;
+    }
+    if (plan.pages.isEmpty) return null;
     final sb = StringBuffer();
     final votes = <String, double>{};
     var id = MIdent();
-    for (var pi = 0; pi < 25; pi++) {
+    for (var pi = 0; pi < plan.pages.length && pi < 25; pi++) {
+      if (stopReq) throw const ScanStopped();
+      if (pi >= 6 && votes.isNotEmpty) break;
+      final rg = plan.pages[pi];
+      if (rg == null) continue;
+      try {
+        final res = await _ocrJpegPage(rec, bytes, rg, 'idj_$pi', keep: true);
+        sb.writeln(res.text);
+        _tidVotes(res.text).forEach((k, v) => votes[k] = (votes[k] ?? 0) + v);
+      } catch (_) {
+        continue;
+      }
+      id = _identify(sb.toString());
+      final rk = _rankVotes(votes);
+      if (id.day != null &&
+          _plausibleDay(id.day, id.month) &&
+          rk.isNotEmpty &&
+          rk.first.value >= 3 &&
+          (rk.length < 2 || rk.first.value >= rk[1].value * 2)) {
+        _dbg('ID_JPEG ${r.pdfName}: ${pi + 1} صفحة');
+        return (sb, votes, id);
+      }
+    }
+    _dbg('ID_JPEG ${r.pdfName}: مش واضح، هنحوّل الصفحات (الطريقة القديمة)');
+    return null;
+  }
+
+  Future<void> _identifyOne(MResult r, File f, TextRecognizer rec) async {
+    final bytes = await f.readAsBytes();
+    var sb = StringBuffer();
+    var votes = <String, double>{};
+    var id = MIdent();
+    final fast = await _identifyFromJpeg(r, bytes, rec);
+    if (fast != null) {
+      sb = fast.$1;
+      votes = fast.$2;
+      id = fast.$3;
+    }
+    for (var pi = 0; fast == null && pi < 25; pi++) {
+      if (stopReq) throw const ScanStopped();
       // بعد 6 صفحات لو لقينا ماكينة نوقف، ولو لسه مفيش نكمّل لحد 25 صفحة
       if (pi >= 6 && votes.isNotEmpty) break;
       var got = false;
       try {
         final dpi = await _safeDpi(bytes, pi, 200);
-        await for (final page in Printing.raster(bytes, pages: [pi], dpi: dpi)) {
+        await for (final page in Printing.raster(
+          bytes,
+          pages: [pi],
+          dpi: dpi,
+        )) {
           got = true;
           final png = await page.toPng();
           final tp = File('$mTmpDir/id_$pi.png');
@@ -10953,7 +19888,8 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
           try {
             final res = await _ocr(rec, tp.path);
             sb.writeln(res.text);
-            _tidVotes(res.text).forEach((k, v) => votes[k] = (votes[k] ?? 0) + v);
+            _tidVotes(res.text)
+                .forEach((k, v) => votes[k] = (votes[k] ?? 0) + v);
           } catch (_) {}
           try {
             tp.deleteSync();
@@ -10978,21 +19914,14 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
     r.votes = votes;
     var tid = rk.isNotEmpty ? rk.first.key : id.tid;
     var fromUnit = false;
-    var strictTid = false;
-    // أصوات ضعيفة (تقريبية) أو مفيش: جرّب Terminal ID مقروء صريح مكرر في الملف (ممكن يكون ماكينة جديدة)
-    if (rk.isEmpty || rk.first.value < 1.0) {
-      final st = _discoverTerminalStrict([sb.toString()]);
-      if (st != null) {
-        tid = st;
-        strictTid = true;
-      }
-    }
     if (tid == null) {
       // مفيش Terminal ID مقروء: نحدد الوحدة من Merchant ID/اسم الوحدة جوه الـ PDF،
       // ولو الوحدة فيها ماكينة واحدة بس نستخدمها (وتتعلّم للمراجعة)
       final row = findUnitExtraIn([sb.toString()]);
       if (row != null) {
-        final same = terminals.entries.where((e) => e.value.excelRow == row).toList();
+        final same = terminals.entries
+            .where((e) => e.value.excelRow == row)
+            .toList();
         if (same.length == 1) {
           tid = same.first.key;
           fromUnit = true;
@@ -11002,13 +19931,15 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
     try {
       final all = sb.toString();
       File('$baseDir/id_debug.txt').writeAsStringSync(
-          '##### ${r.pdfName}\ntid=$tid fromUnit=$fromUnit day=${id.day}.${id.month}\n'
-          'votes=${rk.map((e) => '${e.key}:${e.value}').join(' , ')}\n'
-          '${tid == null ? all.substring(0, all.length > 2500 ? 2500 : all.length) : ''}\n\n',
-          mode: FileMode.append);
+        '##### ${r.pdfName}\ntid=$tid fromUnit=$fromUnit day=${id.day}.${id.month}\n'
+        'votes=${rk.map((e) => '${e.key}:${e.value}').join(' , ')}\n'
+        '${tid == null ? all.substring(0, all.length > 2500 ? 2500 : all.length) : ''}\n\n',
+        mode: FileMode.append,
+      );
     } catch (_) {}
-    final top = strictTid ? 3.0 : (rk.isNotEmpty ? rk.first.value : 0.0);
-    final weak = tid != null &&
+    final top = rk.isNotEmpty ? rk.first.value : 0.0;
+    final weak =
+        tid != null &&
         ((!fromUnit && top < 2) || !_plausibleDay(id.day, id.month));
     if (weak) {
       // مش واضح إنه إيصال ماكينة (توكيل / ملف تاني): تحت المراجعة، من غير تسمية ولا عد
@@ -11019,7 +19950,9 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
         r.monthUsed = id.month;
       }
       r.idOk = false;
-      r.idNotes.add('الملف ده مش واضح إنه إيصال ماكينة (قراءة ضعيفة للـ Terminal ID)، راجعه');
+      r.idNotes.add(
+        'الملف ده مش واضح إنه إيصال ماكينة (قراءة ضعيفة للـ Terminal ID)، راجعه',
+      );
       r.count = 0;
       r.cntOk = true;
       r.seqBad = false;
@@ -11029,7 +19962,9 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
     await _applyName(r, f, tid, id.day, id.month);
     if (fromUnit && r.newName != null) {
       r.idOk = false;
-      r.idNotes.add('Terminal ID مش واضح، الوحدة اتحددت من Merchant ID/الاسم جوه الـ PDF، راجع');
+      r.idNotes.add(
+        'Terminal ID مش واضح، الوحدة اتحددت من Merchant ID/الاسم جوه الـ PDF، راجع',
+      );
     }
   }
 
@@ -11048,7 +19983,10 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
       for (var i = 1; i < g.length; i++) {
         final r = g[i];
         if (!File(r.srcPath).existsSync()) continue;
-        final claimed = results.map((x) => x.tidUsed).whereType<String>().toSet();
+        final claimed = results
+            .map((x) => x.tidUsed)
+            .whereType<String>()
+            .toSet();
         String? alt;
         for (final c in r.altTids) {
           if (c == e.key || claimed.contains(c)) continue;
@@ -11061,7 +19999,9 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
         await _applyName(r, File(r.srcPath), alt, r.dayUsed, r.monthUsed);
         if (r.newName != null) {
           r.idOk = false;
-          r.idNotes.add('الـ PDF اتعرّف على نفس ماكينة ملف تاني، اتسمّى ماكينة ${terminals[alt]!.orderNum} (المرشح التاني من قراءة الـ PDF)، راجع');
+          r.idNotes.add(
+            'الـ PDF اتعرّف على نفس ماكينة ملف تاني، اتسمّى ماكينة ${terminals[alt]!.orderNum} (المرشح التاني من قراءة الـ PDF)، راجع',
+          );
         }
       }
     }
@@ -11085,14 +20025,25 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
       if (e.value.length < 2) continue;
       final info = terminals[e.key];
       for (final r in e.value) {
-        final others = e.value.where((x) => !identical(x, r)).map((x) => x.pdfName).join(' ، ');
+        final others = e.value
+            .where((x) => !identical(x, r))
+            .map((x) => x.pdfName)
+            .join(' ، ');
         r.idOk = false;
-        r.idNotes.add('$tag (${info?.orderNum ?? ''} ${info?.unitName ?? ''}) اتعرفت كمان في: $others — راجع');
+        r.idNotes.add(
+          '$tag (${info?.orderNum ?? ''} ${info?.unitName ?? ''}) اتعرفت كمان في: $others — راجع',
+        );
       }
     }
   }
 
-  Future<void> _applyName(MResult r, File f, String? tid, String? day, String? month) async {
+  Future<void> _applyName(
+    MResult r,
+    File f,
+    String? tid,
+    String? day,
+    String? month,
+  ) async {
     r.idOk = true;
     r.idNotes.clear();
     // نسخة قديمة متسمية للملف ده: نمسحها قبل ما نسمّي من جديد
@@ -11109,9 +20060,7 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
     r.tidUsed = tid;
     if (tid == null || !terminals.containsKey(tid)) {
       r.idOk = false;
-      r.idNotes.add(terminals.isEmpty
-          ? 'مفيش ماكينات متسجلة: شغّل فحص الباتشات (التقفيل) الأول علشان يتعلّم الماكينات، أو ضيفهم من ⋮ ← إدارة الماكينات'
-          : 'مش قادر أعرف الماكينة من الـ PDF${tid != null ? ' (الرقم $tid مش متسجل في الماكينات)' : ''}');
+      r.idNotes.add('مش قادر أعرف الماكينة من الـ PDF');
       return;
     }
     final info = terminals[tid]!;
@@ -11145,26 +20094,33 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
 
   void _tick(int pg, [int? total]) {
     if (!mounted || _curLabel.isEmpty) return;
-    setState(() => status = '$_curLabel • صفحة $pg${total != null ? ' / $total' : ''}');
+    setState(
+      () => status = '$_curLabel • صفحة $pg${total != null ? ' / $total' : ''}',
+    );
   }
 
-  Future<void> _countAll(TextRecognizer rec) async {
+  Future<void> _countAll(TextRecognizer rec, {Set<MResult>? only}) async {
     // ملف التطبيق اتقفل أثناء عدّه 3 مرات: نعدّيه بدل ما نلف في دايرة
     for (final r in results) {
       if (r.pending && r.tries >= 3) {
         r.count = 0;
         r.cntOk = false;
-        r.cntNotes.add('العد وقف أكتر من مرة (التطبيق اتقفل). من ⋮ اختار إعادة العد');
+        r.cntNotes.add(
+          'العد وقف أكتر من مرة (التطبيق اتقفل). من ⋮ اختار إعادة العد',
+        );
       }
     }
-    final todo = results.where((r) => r.pending).toList();
+    final todo = results
+        .where((r) => r.pending && (only == null || only.contains(r)))
+        .toList();
     for (var i = 0; i < todo.length; i++) {
       if (stopReq) break;
       final r = todo[i];
       if (r.excluded) continue; // اتعلّم غلط وإحنا بنعد
       r.tries++;
       saveMState(results);
-      _curLabel = 'عدّ الإيصالات ${i + 1} / ${todo.length}: ${r.newName ?? r.pdfName}';
+      _curLabel =
+          'عدّ الإيصالات ${i + 1} / ${todo.length}: ${r.newName ?? r.pdfName}';
       if (mounted) {
         setState(() {
           status = _curLabel;
@@ -11173,102 +20129,203 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
       }
       try {
         await _countOne(r, rec);
+      } on ScanStopped {
+        // وقفنا في نص الملف: نسيبه "لسه ما اتعدّش" علشان يتكمل من أول مرة تانية
+        r.count = -1;
+        r.tries = 0;
+        r.cntNotes.clear();
+        saveMState(results);
+        break;
       } catch (e, st) {
         _dbg('COUNT_ERROR ${r.pdfName}: $e\n$st');
         r.count = 0;
         r.cntOk = false;
-        r.cntNotes.add('فشل العد: ${e.toString().split('\n').first}. من ⋮ اختار إعادة العد');
+        r.cntNotes.add(
+          'فشل العد: ${e.toString().split('\n').first}. من ⋮ اختار إعادة العد',
+        );
       }
       r.tries = 0;
       saveMState(results);
-      _dbg('COUNT ${i + 1}/${todo.length} ${r.newName ?? r.pdfName} = ${r.count}  RSS=${ProcessInfo.currentRss ~/ 1048576}MB');
+      if (only == null) {
+        logScan(
+          tab: 'mach',
+          title:
+              '${r.cntOk ? '✅' : '⚠️'} ${r.newName ?? r.pdfName}: ${r.count} إيصال',
+          text: r.cntNotes.join('\n'),
+          bad: !r.cntOk,
+          kind: chainRunning ? 'chain' : 'manual',
+          openKey: r.key,
+        );
+      }
+      _dbg(
+        'COUNT ${i + 1}/${todo.length} ${r.newName ?? r.pdfName} = ${r.count}  RSS=${ProcessInfo.currentRss ~/ 1048576}MB',
+      );
       if (!mounted) return;
       setState(() => progressValue = (i + 1) / todo.length);
     }
     _curLabel = '';
   }
 
-
   // العد السريع: بيقرا صورة كل صفحة مرة واحدة من غير تحويل PNG ولا شرائح. بيرجّع false لو الملف مش ممسوح
-  Future<bool> _countOneFast(MResult r, TextRecognizer rec, Uint8List bytes, File src) async {
+  Future<bool> _countOneFast(
+    MResult r,
+    TextRecognizer rec,
+    Uint8List bytes,
+    File src,
+  ) async {
     // البحث في الـ bytes بيشتغل في isolate علشان الواجهة ما تهنجش مع الملفات الكبيرة
-    final ranges = await _pdfJpegRangesAsync(bytes);
+    // خريطة الصفحات: صورة JPEG لكل صفحة بترتيب صفحات الملف (null = الصفحة دي بتتحوّل لوحدها)
+    final plan = await _pdfPagePlanAsync(bytes);
+    final ranges = plan.pages;
     if (ranges.isEmpty) return false;
+    if (plan.note != null) {
+      _dbg('PAGEMAP ${r.pdfName}: ${plan.note}');
+      if (plan.review) r.cntOk = false;
+      r.cntNotes.add(plan.note!);
+    }
+    final rendered = <int>{
+      for (var i = 0; i < ranges.length; i++)
+        if (ranges[i] == null) i,
+    };
+    // ملف الصفحة: صورة الـ JPEG نفسها، أو تحويل الصفحة دي بس لو مش صورة JPEG
+    Future<String> pageFile(int i, String name) async {
+      _ensureMTmp();
+      final rg = ranges[i];
+      if (rg != null) {
+        final p = '$mTmpDir/$name.jpg';
+        await File(p).writeAsBytes(Uint8List.sublistView(bytes, rg[0], rg[1]));
+        return p;
+      }
+      return _renderPagePng(bytes, i, '$mTmpDir/$name.png', 220);
+    }
+
+    var cacheHits = 0, retried = 0;
+    // قراءة صفحة: من الذاكرة لو مرحلة التعريف قرت نفس الصورة بالظبط، غير كده OCR عادي.
+    // لو قراءة صورة الـ JPEG فشلت (خطأ/وقت)، بنجرب الصفحة دي بس بالتحويل مرة واحدة.
+    Future<RecognizedText> readPage(TextRecognizer rr, int i) async {
+      final rg = ranges[i];
+      if (rg != null) {
+        final k = _jpegKey(bytes, rg);
+        final c = _ocrCache.remove(k);
+        if (c != null) {
+          cacheHits++;
+          return c;
+        }
+        try {
+          return await _ocrJpegPage(rr, bytes, rg, 'f_$i');
+        } catch (e) {
+          if (stopReq) rethrow;
+          _dbg(
+            'FAST_PAGE_RETRY ${r.pdfName} p${i + 1}: ${e.toString().split('\n').first}',
+          );
+          retried++;
+        }
+      }
+      final p = await _renderPagePng(bytes, i, '$mTmpDir/f_$i.png', 220);
+      try {
+        return await _ocr(rr, p);
+      } finally {
+        try {
+          File(p).deleteSync();
+        } catch (_) {}
+      }
+    }
+
     final col = MCollector()..trackDups = true;
     final sw = Stopwatch()..start();
     var total = 0, totalMx = 0, failed = 0, slips = 0, total3 = 0;
     final diff = <String>[];
     final empty = <int>[];
-    final pageSm = <int, int>{}; // رقم الصفحة -> عدد الإيصالات المعدودة فيها (الطريقة 1)
+    final pageSm =
+        <int, int>{}; // رقم الصفحة -> عدد الإيصالات المعدودة فيها (الطريقة 1)
     final pageSm2 = <int, int>{}; // نفس الشيء بالطريقة 2
     final pageSm3 = <int, int>{}; // نفس الشيء بالطريقة 3 (الأساسية)
     final pageVote = <int, int>{}; // رقم الصفحة -> العدد اللي 3 أنواع علامات أو أكتر متفقين عليه (0 = مفيش اتفاق)
     var total2 = 0;
     final pageAmt = <int, List<double>>{}; // رقم الصفحة -> المبالغ المقروءة
     final pageAmtN = <int, int>{}; // رقم الصفحة -> عدد علامات AMOUNT
-    final par = _parCount || parallelCount;
-    // ⚡ المتوازي (تجريبي): بنقرا صفحتين مع بعض، وبعدين بنعالج النتايج بترتيب الصفحات (نفس منطق العد العادي)
+    final par = parallelCount;
+    // معالجة نتيجة صفحة (بترتيب الصفحات دايماً - نفس المنطق للمتوازي والعادي)
+    void process(int i, Object out) {
+      try {
+        if (out is! RecognizedText) throw out;
+        final res = out;
+        if (_isIdSlip(res)) {
+          slips++;
+        } else {
+          final sp = _structCount(res);
+          _dbg(
+            'PAGE ${i + 1}: m1=${sp.sm} m2=${sp.sm2} m3=${sp.sm3} ${sp.types} AMT=${sp.dbgAmt}',
+          );
+          total += sp.sm;
+          total2 += sp.sm2;
+          total3 += sp.sm3;
+          totalMx += sp.mx;
+          if (sp.sm == 0) empty.add(i + 1);
+          if ((sp.sm - sp.mx).abs() >= 2)
+            diff.add('${i + 1} (${sp.sm} أو ${sp.mx})');
+          col.pageH = sp.h;
+          col.pages.add(<Anchor>[]);
+          col.curPage = i + 1;
+          _collect(res, 0, 1, col);
+          pageSm[i + 1] = sp.sm;
+          pageSm2[i + 1] = sp.sm2;
+          pageSm3[i + 1] = sp.sm3;
+          pageVote[i + 1] = sp.voteN >= 3 ? sp.vote : 0;
+          pageAmt[i + 1] = sp.amts;
+          pageAmtN[i + 1] = sp.types['amount'] ?? 0;
+        }
+      } catch (e) {
+        failed++;
+        if (failed <= 3)
+          _dbg(
+            'FAST_PAGE_FAIL ${r.pdfName} p${i + 1}: ${e.toString().split('\n').first}',
+          );
+      }
+    }
+
+    // ⚡ المتوازي: طابور مشترك - كل قارئ بياخد الصفحة اللي عليها الدور أول ما يفضى (بدل ما يستنوا بعض كل صفحتين)،
+    // والنتايج بتتعالج بترتيب الصفحات بالظبط زي العد العادي
     if (par) {
       final extra = <TextRecognizer>[
-        for (var k = 1; k < _kParWorkers; k++) TextRecognizer(script: TextRecognitionScript.latin)
+        for (var k = 1; k < _parWorkers; k++)
+          TextRecognizer(script: TextRecognitionScript.latin),
       ];
       final recs = <TextRecognizer>[rec, ...extra];
-      try {
-        for (var i0 = 0; i0 < ranges.length; i0 += recs.length) {
-          final idxs = <int>[for (var k = i0; k < i0 + recs.length && k < ranges.length; k++) k];
-          _ensureMTmp();
-          _tick(i0 + 1, ranges.length);
-          final outs = await Future.wait(<Future<Object>>[
-            for (var j = 0; j < idxs.length; j++)
-              (() async {
-                final i = idxs[j];
-                try {
-                  final path = '$mTmpDir/f_$i.jpg';
-                  await File(path).writeAsBytes(Uint8List.sublistView(bytes, ranges[i][0], ranges[i][1]));
-                  return await _ocr(recs[j], path);
-                } catch (e) {
-                  return e;
-                }
-              })()
-          ]);
-          for (var j = 0; j < idxs.length; j++) {
-            final i = idxs[j];
-            final out = outs[j];
-            try {
-              if (out is! RecognizedText) throw out;
-              final res = out;
-              if (_isIdSlip(res)) {
-                slips++;
-              } else {
-                final sp = _structCount(res);
-                _dbg('PAGE ${i + 1}: m1=${sp.sm} m2=${sp.sm2} m3=${sp.sm3} ${sp.types} AMT=${sp.dbgAmt}');
-                total += sp.sm;
-                total2 += sp.sm2;
-                total3 += sp.sm3;
-                totalMx += sp.mx;
-                if (sp.sm == 0) empty.add(i + 1);
-                if ((sp.sm - sp.mx).abs() >= 2) diff.add('${i + 1} (${sp.sm} أو ${sp.mx})');
-                col.pageH = sp.h;
-                col.pages.add(<Anchor>[]);
-                col.curPage = i + 1;
-                _collect(res, 0, 1, col);
-                pageSm[i + 1] = sp.sm;
-                pageSm2[i + 1] = sp.sm2;
-                pageSm3[i + 1] = sp.sm3;
-                pageVote[i + 1] = sp.voteN >= 3 ? sp.vote : 0;
-                pageAmt[i + 1] = sp.amts;
-                pageAmtN[i + 1] = sp.types['amount'] ?? 0;
-              }
-            } catch (e) {
-              failed++;
-              if (failed <= 3) _dbg('FAST_PAGE_FAIL ${r.pdfName} p${i + 1}: ${e.toString().split('\n').first}');
-            }
-            try {
-              File('$mTmpDir/f_$i.jpg').deleteSync();
-            } catch (_) {}
+      final outs = List<Object?>.filled(ranges.length, null);
+      var next = 0, done = 0, proc = 0;
+      void drain() {
+        while (proc < ranges.length && outs[proc] != null) {
+          process(proc, outs[proc]!);
+          outs[proc] = true; // نفضّي الذاكرة
+          proc++;
+        }
+      }
+
+      Future<void> worker(TextRecognizer rr) async {
+        while (!stopReq) {
+          final i = next++;
+          if (i >= ranges.length) return;
+          Object out;
+          try {
+            out = await readPage(rr, i);
+          } catch (e) {
+            out = e;
           }
+          outs[i] = out;
+          done++;
+          _tick(done, ranges.length);
+          drain();
           await Future.delayed(const Duration(milliseconds: 2));
         }
+      }
+
+      try {
+        _ensureMTmp();
+        _tick(1, ranges.length);
+        await Future.wait(<Future<void>>[for (final rr in recs) worker(rr)]);
+        if (stopReq) throw const ScanStopped();
+        drain();
       } finally {
         for (final e in extra) {
           try {
@@ -11277,49 +20334,44 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
         }
       }
     }
-    if (!par) for (var i = 0; i < ranges.length; i++) {
-      final fp = File('$mTmpDir/f_$i.jpg');
-      try {
-        _ensureMTmp();
-        await fp.writeAsBytes(Uint8List.sublistView(bytes, ranges[i][0], ranges[i][1]));
+    if (!par)
+      for (var i = 0; i < ranges.length; i++) {
+        if (stopReq) throw const ScanStopped();
         _tick(i + 1, ranges.length);
-        final res = await _ocr(rec, fp.path);
-        if (_isIdSlip(res)) {
-          slips++;
-          try {
-            fp.deleteSync();
-          } catch (_) {}
-          continue;
+        Object out;
+        try {
+          out = await readPage(rec, i);
+        } catch (e) {
+          out = e;
         }
-        final sp = _structCount(res);
-        _dbg('PAGE ${i + 1}: m1=${sp.sm} m2=${sp.sm2} m3=${sp.sm3} ${sp.types} AMT=${sp.dbgAmt}');
-        total += sp.sm;
-        total2 += sp.sm2;
-        total3 += sp.sm3;
-        totalMx += sp.mx;
-        if (sp.sm == 0) empty.add(i + 1);
-        if ((sp.sm - sp.mx).abs() >= 2) diff.add('${i + 1} (${sp.sm} أو ${sp.mx})');
-        col.pageH = sp.h;
-        col.pages.add(<Anchor>[]);
-        col.curPage = i + 1;
-        _collect(res, 0, 1, col);
-        pageSm[i + 1] = sp.sm;
-        pageSm2[i + 1] = sp.sm2;
-        pageSm3[i + 1] = sp.sm3;
-        pageVote[i + 1] = sp.voteN >= 3 ? sp.vote : 0;
-        pageAmt[i + 1] = sp.amts;
-        pageAmtN[i + 1] = sp.types['amount'] ?? 0;
-      } catch (e) {
-        failed++;
-        if (failed <= 3) _dbg('FAST_PAGE_FAIL ${r.pdfName} p${i + 1}: ${e.toString().split('\n').first}');
+        process(i, out);
+        await Future.delayed(const Duration(milliseconds: 2));
       }
-      try {
-        fp.deleteSync();
-      } catch (_) {}
-      await Future.delayed(const Duration(milliseconds: 2));
+    _dbg(
+      'FAST${par ? '-PAR$_parWorkers' : ''} ${r.pdfName}: ${ranges.length} صفحة، ${sw.elapsedMilliseconds ~/ 1000}ث، عدد $total (بالطريقة التانية $totalMx)، فشل $failed'
+      '${cacheHits > 0 ? '، من قراءة التعريف $cacheHits' : ''}${rendered.isNotEmpty ? '، اتحولت ${rendered.length}' : ''}${retried > 0 ? '، اتعادت بالتحويل $retried' : ''}',
+    );
+    if (total == 0 || failed == ranges.length) {
+      // مفيش إيصالات اتقرت: الملف بيتعلّم للمراجعة بدل ما يتعد كله تاني بالطريقة البطيئة (اللي نتيجتها مش مضمونة).
+      // الصفحات اللي فشلت اتجربت خلاص بالتحويل صفحة صفحة. لو الملف فيه إيصالات: ⋮ ← "عدّ بالطريقة البطيئة"
+      r.count = 0;
+      r.cntOk = false;
+      r.pageCounts = {};
+      r.pageWarn = {};
+      r.pageNote = {};
+      r.amtSum = 0;
+      r.amtRead = 0;
+      r.cntNotes.add(
+        '0 إيصالات — للمراجعة'
+        '${failed > 0 ? ' • $failed صفحة فشلت قراءتها' : ''}'
+        ' • لو الملف فيه إيصالات: من ⋮ اختار "عدّ بالطريقة البطيئة"',
+      );
+      r.detail =
+          'عدّ سريع${par ? ' متوازي' : ''} • ${ranges.length} صفحة • 0 إيصالات — للمراجعة'
+          '${slips > 0 ? ' • أوراق تعريف مُتجاهلة $slips' : ''}'
+          ' • ⏱ ${fmtElapsed(Duration(seconds: (sw.elapsedMilliseconds / 1000).round()))}';
+      return true;
     }
-    _dbg('FAST${par ? '-PAR' : ''} ${r.pdfName}: ${ranges.length} صفحة، ${sw.elapsedMilliseconds ~/ 1000}ث، عدد $total (بالطريقة التانية $totalMx)، فشل $failed');
-    if (total == 0 || failed == ranges.length) return false; // نرجع للطريقة القديمة
     // ───── صفحات مشكوك فيها: قراءة تانية بعد إزالة الخط الأحمر + عدّ المستطيلات بالشكل ─────
     // بنعيد بس الصفحات اللي طرق العد اختلفت فيها أو عددها مش زي باقي الصفحات (غير آخر صفحة).
     // البديل بيتقبل بس لو القراءة المنضّفة متفقة مع نفسها (الطرق التلاتة نفس الرقم) وعددها مش أقل من الأصلي
@@ -11337,19 +20389,22 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
         freq0[pageSm3[k]!] = (freq0[pageSm3[k]!] ?? 0) + 1;
       }
       if (freq0.isNotEmpty) {
-        final top0 = freq0.entries.reduce((a, b) => a.value >= b.value ? a : b).key;
+        final top0 = freq0.entries
+            .reduce((a, b) => a.value >= b.value ? a : b)
+            .key;
         for (final k in keysSorted.where((k) => k != lastK0)) {
           if (pageSm3[k] != top0) sus.add(k);
         }
       }
     }
     for (final k in (redFixCount ? (sus.toList()..sort()) : <int>[])) {
+      if (stopReq) throw const ScanStopped();
       try {
         _ensureMTmp();
-        final p1 = '$mTmpDir/rr_${k - 1}.jpg';
+        final p1 = await pageFile(k - 1, 'rr_${k - 1}');
         final p2 = '$mTmpDir/rr_${k - 1}_c.jpg';
-        await File(p1).writeAsBytes(Uint8List.sublistView(bytes, ranges[k - 1][0], ranges[k - 1][1]));
-        final rect = await rectCountAsync(p1);
+        // عدّ المستطيلات بيتعمل بس على صورة الـ JPEG (الصفحة المحوّلة خلفيتها شفافة فمش مناسبة له)
+        final rect = rendered.contains(k - 1) ? null : await rectCountAsync(p1);
         await redRemoveAsync(p1, p2);
         final res3 = await _ocr(rec, p2);
         final cs = _structCount(res3);
@@ -11360,18 +20415,29 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
           File(p2).deleteSync();
         } catch (_) {}
         final o = pageSm3[k]!;
-        final cOk = cs.sm == cs.sm2 && cs.sm2 == cs.sm3;
-        _dbg('REDFIX ${r.pdfName} p$k: أصلي=${pageSm[k]}/${pageSm2[k]}/$o منضّف=${cs.sm}/${cs.sm2}/${cs.sm3} مستطيلات=${rect ?? '-'}');
+        // الطريقة 2 (m2) بتعدّ علامات الدفع بس (rrn/amount/appr)، وRRN أضعف
+        // علامة (حصل إن صفحة اتقري فيها 9 RRN بس من 15)، فبتتأخر بواحد حتى بعد
+        // التنضيف. الاتفاق الحقيقي هو m1 == m3؛ تأخّر m2 لوحده مش سبب نرفض
+        // تصحيح الطريقتين الأساسيتين متفقين عليه، بشرط m2 ما يعدّيش m3.
+        final cOk = cs.sm == cs.sm3 && cs.sm2 <= cs.sm3;
+        _dbg(
+          'REDFIX ${r.pdfName} p$k: أصلي=${pageSm[k]}/${pageSm2[k]}/$o منضّف=${cs.sm}/${cs.sm2}/${cs.sm3} مستطيلات=${rect ?? '-'}',
+        );
         int? pick;
         String? why;
         if (cOk && cs.sm3 >= o && cs.sm3 != o) {
           if (rect != null && rect != cs.sm3 && rect == o) {
-            why = 'القراءة بعد إزالة الأحمر ${cs.sm3} والمستطيلات $rect، فاتحفظ $o (راجع)';
+            why =
+                'القراءة بعد إزالة الأحمر ${cs.sm3} والمستطيلات $rect، فاتحفظ $o (راجع)';
           } else {
             pick = cs.sm3;
             why = 'اتصحّحت من $o لـ ${cs.sm3} بعد إزالة الخط الأحمر';
           }
-        } else if (!cOk && rect != null && rect != o && rect == cs.sm3 && rect >= o) {
+        } else if (!cOk &&
+            rect != null &&
+            rect != o &&
+            rect == cs.sm3 &&
+            rect >= o) {
           pick = rect;
           why = 'اتصحّحت من $o لـ $rect (القراءة المنضّفة والمستطيلات اتفقوا)';
         } else if (rect != null && rect != o && !(cOk && cs.sm3 == o)) {
@@ -11406,7 +20472,8 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
           for (final k in bodyG) {
             final cur = pageSm3[k]!;
             if (cur == tp.key + 1 && pageVote[k] == tp.key) {
-              pageNote[k] = 'اتصحّحت من $cur لـ ${tp.key}: الصفحة الكاملة ${tp.key} إيصال والعلامات متفقة على ${tp.key} (راجع)';
+              pageNote[k] =
+                  'اتصحّحت من $cur لـ ${tp.key}: الصفحة الكاملة ${tp.key} إيصال والعلامات متفقة على ${tp.key} (راجع)';
               _dbg('GUARD ${r.pdfName} p$k: $cur -> ${tp.key}');
               pageSm[k] = tp.key;
               pageSm2[k] = tp.key;
@@ -11426,28 +20493,34 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
     var dualInfo = '';
     var dualNote = '';
     // العدد الأساسي = الطريقة 3 (التسلسل الرأسي). الطريقتين التانيين (1 و2) للمقارنة والتحذير.
-    var chosenM = countMethod; // الطريقة اللي اتختار منها العدد (من قايمة طرق العد)
-    final pickedTotal = chosenM == 1 ? total1 : (chosenM == 2 ? total2 : total3);
+    var chosenM =
+        countMethod; // الطريقة اللي اتختار منها العدد (من قايمة طرق العد)
+    final pickedTotal = chosenM == 1
+        ? total1
+        : (chosenM == 2 ? total2 : total3);
     if (pickedTotal <= 0) chosenM = total3 > 0 ? 3 : 1;
     total = chosenM == 1 ? total1 : (chosenM == 2 ? total2 : total3);
-    // العدد بيتحدد من القراءة بس. الباتش والسيستم بيتقارنوا بيه في التقرير ومش بيأثروا عليه أبداً.
-    // ───── آخر صفحة: قراءة تانية بصورة محسّنة للمقارنة بس (من غير أي مرجع من الباتش أو السيستم) ─────
+    // العدد بيتحدد من القراءة بس. الباتش بيتقارن بيه في التقرير ومش بيأثروا عليه أبداً.
+    // ───── آخر صفحة: قراءة تانية بصورة محسّنة للمقارنة بس (من غير أي مرجع من الباتش) ─────
+    if (stopReq) throw const ScanStopped();
     var lastInfo = '';
     final lastKeys = pageSm3.keys.toList()..sort();
     if (lastKeys.isNotEmpty) {
       final lastK = lastKeys.last;
-      final lm1 = pageSm[lastK] ?? 0, lm2 = pageSm2[lastK] ?? 0, lm3 = pageSm3[lastK] ?? 0;
+      final lm1 = pageSm[lastK] ?? 0,
+          lm2 = pageSm2[lastK] ?? 0,
+          lm3 = pageSm3[lastK] ?? 0;
       final curLast = chosenM == 1 ? lm1 : (chosenM == 2 ? lm2 : lm3);
       final lastDisagree = lm1 != lm3 || lm2 != lm3;
-      final seqMiss = sc.rangeLen != null && sc.full >= total * 0.8 && total != sc.rangeLen;
+      final seqMiss =
+          sc.rangeLen != null && sc.full >= total * 0.8 && total != sc.rangeLen;
       lastInfo = ' • آخر صفحة ($lastK): $curLast إيصال';
       if (dualCount || lastDisagree || seqMiss) {
         try {
           final i = lastK - 1;
           _ensureMTmp();
-          final p1 = '$mTmpDir/last_$i.jpg';
+          final p1 = await pageFile(i, 'last_$i');
           final p2 = '$mTmpDir/last_${i}_e.jpg';
-          await File(p1).writeAsBytes(Uint8List.sublistView(bytes, ranges[i][0], ranges[i][1]));
           await enhanceImageAsync(p1, p2);
           final res2 = await _ocr(rec, p2);
           final sp2 = _structCount(res2);
@@ -11457,10 +20530,14 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
           try {
             File(p2).deleteSync();
           } catch (_) {}
-          _dbg('LASTPAGE ${r.pdfName} p$lastK: أصلي=$lm1/$lm2/$lm3 محسّن=${sp2.sm}/${sp2.sm2}/${sp2.sm3}');
+          _dbg(
+            'LASTPAGE ${r.pdfName} p$lastK: أصلي=$lm1/$lm2/$lm3 محسّن=${sp2.sm}/${sp2.sm2}/${sp2.sm3}',
+          );
           if (sp2.sm3 != lm3) {
             r.cntOk = false;
-            r.cntNotes.add('آخر صفحة ($lastK) اتقرت مرتين بنتيجتين مختلفتين: $lm3 / ${sp2.sm3} (راجعها)');
+            r.cntNotes.add(
+              'آخر صفحة ($lastK) اتقرت مرتين بنتيجتين مختلفتين: $lm3 / ${sp2.sm3} (راجعها)',
+            );
           } else {
             lastInfo += ' ✓ اتأكدت بقراءة تانية';
           }
@@ -11478,15 +20555,19 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
       }
       final pgTxt = pg.isEmpty ? '' : ' • الصفحات: ${pg.join('، ')}';
       // العدد الأساسي (طريقة 3) بيفضل دايماً، ونعلّم الملف للمراجعة
-      dualNote = 'طرق العد اختلفت: $total1 / $total2 / $total3 (المعروض $total)$pgTxt (راجع)';
+      dualNote =
+          'طرق العد اختلفت: $total1 / $total2 / $total3 (المعروض $total)$pgTxt (راجع)';
     }
     r.count = total;
     r.pageCounts = {
-      for (final k in (pageSm3.keys.toList()..sort())) k: chosenM == 1 ? (pageSm[k] ?? 0) : (chosenM == 2 ? (pageSm2[k] ?? 0) : (pageSm3[k] ?? 0))
+      for (final k in (pageSm3.keys.toList()..sort()))
+        k: chosenM == 1
+            ? (pageSm[k] ?? 0)
+            : (chosenM == 2 ? (pageSm2[k] ?? 0) : (pageSm3[k] ?? 0)),
     };
     r.pageWarn = {
       for (final k in pageSm3.keys)
-        if (pageSm[k] != pageSm3[k] || pageSm2[k] != pageSm3[k]) k
+        if (pageSm[k] != pageSm3[k] || pageSm2[k] != pageSm3[k]) k,
     };
     r.pageNote = Map<int, String>.from(pageNote);
     for (final k in pageNote.keys) {
@@ -11495,8 +20576,11 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
     // أرقام إيصالات ناقصة في صفحة معينة (بس لو أغلب أرقام الـ RRN اتقرت، غير كده الأرقام الناقصة بتبقى مش اتقرت مش مفقودة)
     if (sc.rangeLen != null && sc.full >= total * 0.8) {
       sc.seqMissingByPage.forEach((pg, nums) {
-        final txt = 'أرقام إيصالات ناقصة بعد الصفحة دي: ${nums.take(5).map((n) => n.toString().padLeft(6, '0')).join(' - ')}';
-        r.pageNote[pg] = r.pageNote[pg] == null ? txt : '${r.pageNote[pg]} • $txt';
+        final txt =
+            'أرقام إيصالات ناقصة بعد الصفحة دي: ${nums.take(5).map((n) => n.toString().padLeft(6, '0')).join(' - ')}';
+        r.pageNote[pg] = r.pageNote[pg] == null
+            ? txt
+            : '${r.pageNote[pg]} • $txt';
         r.pageWarn.add(pg);
       });
     }
@@ -11508,7 +20592,8 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
         r.amtSum += x;
       }
     });
-    r.detail = 'عدّ سريع${par ? ' متوازي' : ''} • ${ranges.length} صفحة • RRN مقروء ${sc.full}${sc.rangeText}'
+    r.detail =
+        'عدّ سريع${par ? ' متوازي' : ''} • ${ranges.length} صفحة • RRN مقروء ${sc.full}${sc.rangeText}'
         '${slips > 0 ? ' • أوراق تعريف مُتجاهلة $slips' : ''}'
         ' • ⏱ ${fmtElapsed(Duration(seconds: (sw.elapsedMilliseconds / 1000).round()))}';
     if (dualInfo.isNotEmpty) r.detail += dualInfo;
@@ -11525,7 +20610,9 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
       r.cntNotes.add('صفحات ما لقيتش فيها إيصالات: ${empty.join('، ')}');
     }
     if (diff.isNotEmpty) {
-      r.cntNotes.add('صفحات الطريقتين اختلفوا فيها: ${diff.join('، ')} (راجعها لو العدد مهم)');
+      r.cntNotes.add(
+        'صفحات الطريقتين اختلفوا فيها: ${diff.join('، ')} (راجعها لو العدد مهم)',
+      );
     }
     // الصفحات الكاملة غالباً نفس العدد (10 أو 15 مثلاً) وآخر صفحة بس بتقل: نعلّم الصفحة الشاذة
     if (pageSm3.length >= 4) {
@@ -11542,9 +20629,12 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
         for (final k in body) {
           if (pageSm3[k] != top.key) odd.add('$k (${pageSm3[k]})');
         }
-        if (pageSm3[lastK]! > top.key) odd.add('$lastK (${pageSm3[lastK]}) آخر صفحة أكتر من باقي الصفحات');
+        if (pageSm3[lastK]! > top.key)
+          odd.add('$lastK (${pageSm3[lastK]}) آخر صفحة أكتر من باقي الصفحات');
         if (odd.isNotEmpty) {
-          r.cntNotes.add('أغلب الصفحات ${top.key} إيصال، والصفحات دي مختلفة: ${odd.join('، ')} (راجعها)');
+          r.cntNotes.add(
+            'أغلب الصفحات ${top.key} إيصال، والصفحات دي مختلفة: ${odd.join('، ')} (راجعها)',
+          );
         }
       }
     }
@@ -11552,9 +20642,14 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
     if (sc.rangeLen != null && sc.full >= total * 0.8 && total != sc.rangeLen) {
       // فرق أقل من kSoftGap إيصالات (ناقص أو زيادة): ملاحظة تحذير بس ومش مراجعة
       if ((total - sc.rangeLen!).abs() >= kSoftGap) r.seqBad = true;
-      final miss = sc.seqMissing.take(10).map((n) => n.toString().padLeft(6, '0')).join(' - ');
-      r.cntNotes.add('العدد $total بس التسلسل ${sc.rangeLen}'
-          '${sc.seqMissing.isNotEmpty ? '\nأرقام مش لاقيها: [ $miss ]${sc.seqMissing.length > 10 ? ' ...' : ''}' : ''}');
+      final miss = sc.seqMissing
+          .take(10)
+          .map((n) => n.toString().padLeft(6, '0'))
+          .join(' - ');
+      r.cntNotes.add(
+        'العدد $total بس التسلسل ${sc.rangeLen}'
+        '${sc.seqMissing.isNotEmpty ? '\nأرقام مش لاقيها: [ $miss ]${sc.seqMissing.length > 10 ? ' ...' : ''}' : ''}',
+      );
     }
     if (sc.otherDay.length >= 3 && sc.otherDay.length >= total * 0.1) {
       r.cntOk = false;
@@ -11572,17 +20667,24 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
           byPg[p] = (byPg[p] ?? 0) + 1;
         }
         final pgs = byPg.keys.toList()..sort();
-        final where = pgs.map((p) => byPg[p]! > 1 ? 'صفحة $p (${byPg[p]} مرات)' : 'صفحة $p').join(' و ');
+        final where = pgs
+            .map((p) => byPg[p]! > 1 ? 'صفحة $p (${byPg[p]} مرات)' : 'صفحة $p')
+            .join(' و ');
         r.cntNotes.add('إيصال متكرر رقم ${e.key.substring(6)}: $where');
       }
-      if (es.length > 8) r.cntNotes.add('إيصال متكرر: و ${es.length - 8} تانيين كمان');
+      if (es.length > 8)
+        r.cntNotes.add('إيصال متكرر: و ${es.length - 8} تانيين كمان');
     }
     if (r.newName == null && sc.tid != null) {
       await _applyName(r, src, sc.tid, sc.day, sc.month);
-    } else if (sc.tid != null && terminals[sc.tid] != null && r.orderNum != null &&
+    } else if (sc.tid != null &&
+        terminals[sc.tid] != null &&
+        r.orderNum != null &&
         terminals[sc.tid]!.orderNum != r.orderNum) {
       r.cntOk = false;
-      r.cntNotes.add('العد لقى ماكينة ${terminals[sc.tid]!.orderNum} بس التسمية ماكينة ${r.orderNum}، راجع');
+      r.cntNotes.add(
+        'العد لقى ماكينة ${terminals[sc.tid]!.orderNum} بس التسمية ماكينة ${r.orderNum}، راجع',
+      );
     }
     return true;
   }
@@ -11604,9 +20706,14 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
       return;
     }
     final bytes = await src.readAsBytes();
-    if (fastCount) {
+    // "عدّ بالطريقة البطيئة" من ⋮ : المرة دي بس الملف ده يتعد بالتحويل + الشرائح (الطريقة القديمة الكاملة)
+    final forceSlow = _forceSlow.remove(r.key);
+    if (forceSlow) _dbg('FORCE_SLOW ${r.pdfName}');
+    if (fastCount && !forceSlow) {
       try {
         if (await _countOneFast(r, rec, bytes, src)) return;
+      } on ScanStopped {
+        rethrow;
       } catch (e) {
         _dbg('FAST فشل وهنكمل بالطريقة الدقيقة: $e');
       }
@@ -11624,13 +20731,18 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
     final failedPages = <int>[];
     var consecFail = 0;
     for (var pg = 1; pg <= 400; pg++) {
+      if (stopReq) throw const ScanStopped();
       var got = false;
       Object? lastErr;
       for (var attempt = 0; attempt < 2 && !got; attempt++) {
         try {
           final t0 = swAll.elapsedMilliseconds;
           final dpi = dpiCache ??= await _safeDpi(bytes, pg - 1, 220);
-          await for (final page in Printing.raster(bytes, pages: [pg - 1], dpi: dpi)) {
+          await for (final page in Printing.raster(
+            bytes,
+            pages: [pg - 1],
+            dpi: dpi,
+          )) {
             got = true;
             nPages++;
             _tick(pg);
@@ -11648,10 +20760,15 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
         } catch (e) {
           lastErr = e;
           if (got && !_pageEnd(e)) {
-            failedPages.add(pg); // الصفحة اتقرت جزئياً وفشلت: نسجّلها بدل ما تتبلع
-            _dbg('PAGE_FAIL ${r.pdfName} p$pg: ${e.toString().split('\n').first}');
+            failedPages.add(
+              pg,
+            ); // الصفحة اتقرت جزئياً وفشلت: نسجّلها بدل ما تتبلع
+            _dbg(
+              'PAGE_FAIL ${r.pdfName} p$pg: ${e.toString().split('\n').first}',
+            );
           }
-          if (_pageEnd(e) || got) break; // آخر صفحة عدّت، أو الصفحة اتقرت جزئياً: ما نعيدهاش
+          if (_pageEnd(e) || got)
+            break; // آخر صفحة عدّت، أو الصفحة اتقرت جزئياً: ما نعيدهاش
         }
       }
       if (got) {
@@ -11666,19 +20783,27 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
       failedPages.add(pg);
       consecFail++;
       if (consecFail >= 2) {
-        failedPages.removeRange(failedPages.length - consecFail, failedPages.length);
+        failedPages.removeRange(
+          failedPages.length - consecFail,
+          failedPages.length,
+        );
         break;
       }
     }
-    _dbg('PAGES ${r.pdfName}: $nPages صفحة، المجموع ${swAll.elapsedMilliseconds ~/ 1000}ث '
-        '(raster+png ${tRaster ~/ 1000}ث، شرائح ${_tmStrips ~/ 1000}ث، OCR ${_tmOcr ~/ 1000}ث)');
+    _dbg(
+      'PAGES ${r.pdfName}: $nPages صفحة، المجموع ${swAll.elapsedMilliseconds ~/ 1000}ث '
+      '(raster+png ${tRaster ~/ 1000}ث، شرائح ${_tmStrips ~/ 1000}ث، OCR ${_tmOcr ~/ 1000}ث)',
+    );
     final sc = col.finish();
     r.count = sc.count;
     if (failedPages.isNotEmpty) {
       r.cntOk = false;
-      r.cntNotes.add('صفحات فشلت قراءتها: ${failedPages.join('، ')}، العدد ممكن يكون ناقص');
+      r.cntNotes.add(
+        'صفحات فشلت قراءتها: ${failedPages.join('، ')}، العدد ممكن يكون ناقص',
+      );
     }
-    r.detail = 'RRN كامل ${sc.full} • ناقص القراءة ${sc.partial}${sc.rangeText}'
+    r.detail =
+        'RRN كامل ${sc.full} • ناقص القراءة ${sc.partial}${sc.rangeText}'
         '${col.slips > 0 ? ' • أوراق تعريف مُتجاهلة ${col.slips}' : ''}'
         ' • ⏱ ${fmtElapsed(Duration(seconds: (swAll.elapsedMilliseconds / 1000).round()))}';
     if (!sc.agree) {
@@ -11696,25 +20821,46 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
     if (r.newName == null && sc.tid != null) {
       // التعريف السريع فشل: نسمّي من نتيجة العد الكاملة
       await _applyName(r, src, sc.tid, sc.day, sc.month);
-    } else if (sc.tid != null && terminals[sc.tid] != null && r.orderNum != null &&
+    } else if (sc.tid != null &&
+        terminals[sc.tid] != null &&
+        r.orderNum != null &&
         terminals[sc.tid]!.orderNum != r.orderNum) {
       r.cntOk = false;
-      r.cntNotes.add('العد لقى ماكينة ${terminals[sc.tid]!.orderNum} بس التسمية ماكينة ${r.orderNum}، راجع');
+      r.cntNotes.add(
+        'العد لقى ماكينة ${terminals[sc.tid]!.orderNum} بس التسمية ماكينة ${r.orderNum}، راجع',
+      );
     }
   }
 
-  Future<void> recount(MResult r) async {
+  // ملفات المستخدم طلب لها العد بالطريقة البطيئة (مرة واحدة)
+  final Set<String> _forceSlow = <String>{};
+
+  Future<void> recount(MResult r, {bool slow = false}) async {
+    if (slow) {
+      _forceSlow.add(r.key);
+    } else {
+      _forceSlow.remove(r.key);
+    }
     r.count = -1;
     r.tries = 0;
     saveMState(results);
-    if (mounted) setState(() => status = 'اتعلّم للعد. اضغط \"بدء العد\".');
+    if (mounted)
+      setState(() => status = 'اتعلّم للعد. اضغط \"فحص إيصالات الدفع\".');
   }
 
   List<String> missingMachines() {
-    final got = results.where((r) => !r.excluded).map((r) => r.orderNum).whereType<int>().toSet();
+    final ign = loadIgnoredMachines();
+    final got = results
+        .where((r) => !r.excluded)
+        .map((r) => r.orderNum)
+        .whereType<int>()
+        .toSet();
     final out = <String>[];
-    for (final n in expectedMachineNums()) {
-      if (!got.contains(n)) out.add('$n ${terminals[numToTid[n]]!.unitName}');
+    for (var n = 1; n <= machineCount; n++) {
+      final tid = numToTid[n];
+      if (tid == null || (terminals[tid]?.spare ?? true) || ign.contains(n))
+        continue;
+      if (!got.contains(n)) out.add('$n ${terminals[tid]!.unitName}');
     }
     return out;
   }
@@ -11753,17 +20899,6 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
     if (mounted) setState(() {});
   }
 
-  Future<void> shareLog() async {
-    final f = File('$baseDir/id_debug.txt');
-    if (!f.existsSync()) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('مفيش لوج لسه. شغّل الفحص الأول.')),
-      );
-      return;
-    }
-    await Share.shareXFiles([XFile(f.path, mimeType: 'text/plain')], text: 'لوج إيصالات الدفع');
-  }
-
   @override
   Widget build(BuildContext context) {
     return PopScope(
@@ -11787,7 +20922,17 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
     final reviewN = results.where((r) => !r.ok).length;
     final pendCount = results.where((r) => r.pending).length;
     final named = results.where((r) => r.newName != null && !r.excluded).length;
-    final totalRc = results.fold<int>(0, (a, r) => a + (r.count > 0 && !r.excluded ? r.count : 0));
+    final totalRc = results.fold<int>(
+      0,
+      (a, r) => a + (r.count > 0 && !r.excluded ? r.count : 0),
+    );
+    final visRes = _visibleResults();
+    final mCounts = <int, int>{};
+    for (final r in results) {
+      if (r.excluded || r.orderNum == null || r.count < 0) continue;
+      mCounts[r.orderNum!] = (mCounts[r.orderNum!] ?? 0) + r.count;
+    }
+    machCountByNum = mCounts;
     _syncBadge(machBadge, reviewN);
     machBusyG = busy;
     return Scaffold(
@@ -11796,8 +20941,9 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
         titleSpacing: 12,
         title: const AppTitle(),
         actions: [
+          const NotificationBellButton(),
           const HeaderButtons(),
-          _moreMenu(context, busy: busy, onLog: shareLog),
+          _moreMenu(context, busy: busy),
         ],
       ),
       bottomNavigationBar: _scanBar(
@@ -11814,86 +20960,149 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
       body: ListView(
         padding: const EdgeInsets.fromLTRB(8, 6, 8, 8),
         children: [
-          _settingsCard([
-            _switchRow('فحص تلقائي (بيراقب الملفات الجديدة ويفحصها لوحده)', autoScan, (v) => _setAuto(v)),
-            _countMethodsPanel(busy: busy, onChanged: () => setState(() {})),
-            const Divider(height: 4),
-            InkWell(
-              onTap: () => setState(() => settingsOpen = !settingsOpen),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 8),
-                child: Row(
-                  children: [
-                    const Icon(Icons.tune, size: 18),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                          'إعدادات المصدر • ${_periodLabelOf(days)} • ${pdfDir == null ? 'واتساب' : baseName(pdfDir!)}',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(fontSize: 13)),
-                    ),
-                    Icon(settingsOpen ? Icons.expand_less : Icons.expand_more),
-                  ],
-                ),
+          _settingsCollapsed(
+            context,
+            '${pdfDir != null ? baseName(pdfDir!) : _l(context, 'واتساب', 'WhatsApp')} • ${_periodLabelOf(days)}'
+            ' • ${_l(context, 'المخرجات', 'Output')}: ${destDir == defaultMDest ? _l(context, 'الافتراضي', 'Default') : baseName(destDir)}'
+            '${autoScan ? ' • ${_l(context, 'فحص تلقائي ✓', 'Auto-scan ✓')}' : ''}',
+            [
+              _switchRow(
+                'فحص تلقائي خفيف (يعدّ الملف الجديد لوحده ويبعتلك إشعار بالنتيجة)',
+                autoScan,
+                (v) => _setAuto(v),
               ),
-            ),
-            if (settingsOpen) ...[
+              _countMethodsPanel(busy: busy, onChanged: () => setState(() {})),
               const Divider(height: 4),
-              _periodRow(days, busy, (d) {
-                setState(() => days = d);
-                sharedDays.value = d;
-              }),
-              const Divider(height: 10),
-              _pathRow(Icons.folder_open, 'المصدر', pdfDir ?? 'واتساب - مستندات (تلقائي)',
-                  busy ? null : pickDir,
-                  onReset: pdfDir != null && !busy
-                      ? () {
-                          savePdfDir(null);
-                          setState(() => pdfDir = null);
-                        }
-                      : null),
-              _pathRow(Icons.drive_file_move_outline, 'الإخراج',
-                  '$destDir${destDir == defaultMDest ? ' (افتراضي)' : ''}', busy ? null : pickOut,
-                  onReset: destDir != defaultMDest && !busy ? useDefaultOut : null,
-                  actions: [
-                    _pathAct(Icons.open_in_new, 'فتح فولدر الإخراج', 'Open output folder', openDest),
-                    _pathAct(Icons.drive_file_move, 'نقل الملفات لفولدر', 'Move files to a folder',
-                        busy ? null : transferGood),
-                  ]),
+              _sourceChips(
+                context,
+                busy: busy,
+                days: days,
+                onDays: (d) {
+                  setState(() => days = d);
+                  sharedDays.value = d;
+                },
+                periodLabel: _periodLabelOf(days),
+                sourcePath: pdfDir,
+                onPickSource: pickDir,
+                onUseWhatsApp: () {
+                  savePdfDir(null);
+                  setState(() => pdfDir = null);
+                },
+              ),
+              _outputCard(
+                context,
+                busy: busy,
+                outPath: destDir,
+                outIsDefault: destDir == defaultMDest,
+                onPickOut: pickOut,
+                onUseDefaultOut: useDefaultOut,
+                onOpenOut: openDest,
+              ),
             ],
-          ]),
+          ),
           _runAllCard(),
           _statusBox(status),
           const SizedBox(height: 6),
-          Row(
-            children: [
-              _statCard(Icons.description, 'ملفات', '${results.length}', Colors.blue),
-              _statCard(Icons.drive_file_rename_outline, 'اتسمّى', '$named', Colors.green),
-              _statCard(Icons.receipt_long, 'إيصالات', '$totalRc', Colors.purple),
-              _statCard(Icons.hourglass_bottom, 'لسه', '$pendCount', Colors.amber),
-              _statCard(Icons.fact_check, 'مراجعة', '$reviewN', Colors.orange),
+          _statHero(
+            context,
+            Icons.folder_copy_outlined,
+            'ملفات',
+            '${results.length}',
+            [
+              _statChip(
+                Icons.drive_file_rename_outline,
+                'اتسمّى',
+                '$named',
+                Colors.blueGrey,
+              ),
+              _statChip(
+                Icons.receipt_long,
+                'إيصالات',
+                '$totalRc',
+                Colors.blueGrey,
+              ),
+              _statChip(
+                Icons.hourglass_bottom,
+                'لسه',
+                '$pendCount',
+                Colors.amber,
+              ),
+              _statChip(
+                Icons.fact_check_outlined,
+                'مراجعة',
+                '$reviewN',
+                kReviewTone,
+              ),
             ],
           ),
           const SizedBox(height: 6),
           _actionRow([
-            _quickBtnG(context, Icons.insights, _l(context, 'التقرير', 'Report'),
-                results.isEmpty ? null : openOverview),
-            _quickBtnG(context, Icons.chat, 'إرسال الكل ($named)',
-                (busy && !namingDone) || named == 0 ? null : shareAll),
-            _quickBtnG(context, Icons.bolt, 'عد متوازي',
-                (busy || chainRunning) ? null : _startCountParallel),
-            _quickBtnG(context, Icons.picture_as_pdf, 'يدوي', busy ? null : pickManualPdfs),
+            _quickBtnG(
+              context,
+              Icons.note_add_outlined,
+              'يدوي',
+              busy ? null : pickManualPdfs,
+              primary: true,
+            ),
+            _quickBtnG(
+              context,
+              Icons.drive_file_move_outlined,
+              _l(context, 'نقل', 'Move'),
+              (busy && !namingDone) || results.every((r) => r.excluded)
+                  ? null
+                  : transferGood,
+              primary: true,
+            ),
+            _quickBtnG(
+              context,
+              Icons.chat_outlined,
+              'إرسال الكل ($named)',
+              (busy && !namingDone) || named == 0 ? null : shareAll,
+              primary: true,
+            ),
+            _actionDivider(),
+            _quickBtnG(
+              context,
+              Icons.insights,
+              _l(context, 'التقرير', 'Report'),
+              results.isEmpty ? null : openOverview,
+            ),
           ]),
           const SizedBox(height: 4),
-          _filterRow(reviewOnly, results.length, reviewN, (v) => setState(() => reviewOnly = v)),
-          _reviewTools(context,
-              hint: _l(context, 'اسحب أي ملف لتعليمه: صح ✓ أو غلط ✗',
-                  'Swipe any file to mark it: OK ✓ or wrong ✗'),
-              count: reviewN,
-              reviewOnly: reviewOnly,
-              busy: busy,
-              onRestOk: markRestOk),
+          _filterRowCompact(
+            reviewOnly,
+            results.length,
+            reviewN,
+            (v) => setState(() => reviewOnly = v),
+          ),
+          _reviewTools(
+            context,
+            hint: _l(
+              context,
+              'اسحب أي ملف لتعليمه: صح ✓ أو غلط ✗',
+              'Swipe any file to mark it: OK ✓ or wrong ✗',
+            ),
+            count: reviewN,
+            reviewOnly: reviewOnly,
+            busy: busy,
+            onRestOk: markRestOk,
+          ),
+          if (results.isNotEmpty)
+            _listTools(
+              context,
+              remaining: reviewN,
+              total: results.length,
+              controller: _searchCtl,
+              onQuery: (v) => setState(() => _q = v),
+              sort: _sort,
+              sortLabels: [
+                _l(context, 'الترتيب الأصلي', 'Original order'),
+                _l(context, 'رقم الماكينة', 'Machine number'),
+                _l(context, 'الأكبر فرقاً', 'Largest gap'),
+                _l(context, 'الأكثر إيصالات', 'Most receipts'),
+              ],
+              onSort: (v) => setState(() => _sort = v),
+            ),
           if (missing.isNotEmpty) ...[
             const SizedBox(height: 10),
             Container(
@@ -11903,1168 +21112,798 @@ class _MachinesPageState extends State<MachinesPage> with WidgetsBindingObserver
                 border: Border.all(color: _tintBorder(context, Colors.amber)),
                 borderRadius: BorderRadius.circular(8),
               ),
-              child: Text('⚠️ ماكينات ما وصلش ملفها (${missing.length}): ${missing.join(' ، ')}',
-                  style: const TextStyle(fontSize: 13)),
+              child: Text(
+                '⚠️ ماكينات ما وصلش ملفها (${missing.length}): ${missing.join(' ، ')}',
+                style: const TextStyle(fontSize: 13),
+              ),
             ),
           ],
           const SizedBox(height: 10),
-          for (final r in results.where((r) => !reviewOnly || !r.ok))
-            Builder(builder: (context) {
-              final match = _batchMatch(r);
-              return Dismissible(
-                key: ValueKey('t_${r.key}'),
-                confirmDismiss: (dir) async {
-                  setVerdict(r, dir == DismissDirection.startToEnd ? 1 : -1, toggle: false);
-                  return false;
-                },
-                background: Container(
-                  color: _tintBg(context, Colors.green, strong: true),
-                  alignment: AlignmentDirectional.centerStart,
-                  padding: const EdgeInsets.symmetric(horizontal: 20),
-                  child: const Text('صح ✓', style: TextStyle(fontWeight: FontWeight.bold)),
-                ),
-                secondaryBackground: Container(
-                  color: _tintBg(context, Colors.red, strong: true),
-                  alignment: AlignmentDirectional.centerEnd,
-                  padding: const EdgeInsets.symmetric(horizontal: 20),
-                  child: const Text('غلط ✗', style: TextStyle(fontWeight: FontWeight.bold)),
-                ),
-                child: Card(
-                  margin: const EdgeInsets.symmetric(vertical: 2),
-                  color: r.excluded
-                      ? _tintBg(context, Colors.grey, strong: true)
-                      : (match == null
+          if (results.isEmpty && busy) const _SkeletonList(),
+          if (results.isEmpty && !busy)
+            _emptyState(
+              context,
+              Icons.folder_copy,
+              _l(context, 'مفيش ملفات لسه', 'No files yet'),
+              _l(
+                context,
+                'اضغط "فحص إيصالات الدفع" علشان نقرا ملفات الـ PDF ونسمّيها.',
+                'Tap "Scan payment receipts" to read and rename the PDF files.',
+              ),
+            ),
+          if (results.isNotEmpty && visRes.isEmpty)
+            Padding(
+              padding: const EdgeInsets.all(24),
+              child: Center(
+                child: w.Text(_l(context, 'مفيش نتايج.', 'No results.')),
+              ),
+            ),
+          for (final r in visRes)
+            Builder(
+              builder: (context) {
+                final match = _batchMatch(r);
+                final soft = _batchSoft(r);
+                final stripColor = _mStripColor(r);
+                final Color? cardTint = r.excluded
+                    ? _tintBg(context, Colors.grey, strong: true)
+                    : (match == null
                           ? null
-                          : (match ? _tintBg(context, Colors.green) : _tintBg(context, Colors.red))),
-                  child: ListTile(
-                    contentPadding: const EdgeInsets.symmetric(horizontal: 12),
-                    onTap: () => openReport(r),
-                    title: Text(r.newName ?? '؟ ${r.pdfName}',
-                        style: TextStyle(
-                            fontWeight: FontWeight.bold,
-                            decoration: r.excluded ? TextDecoration.lineThrough : null)),
-                    subtitle: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        w.Text(
-                            '${r.verdict > 0 ? _l(context, '✓ اتراجع: صح\n', '✓ Reviewed: OK\n') : ''}'
-                            '${r.pending && busy ? _l(context, 'بيتعدّ...', 'Counting...') : _mSummary(context, r)}'
-                            '${r.notes.isEmpty ? '' : '\n${_l(context, '⚠️ ${r.notes.length} ملاحظة - اضغط لفتح التقرير', '⚠️ ${r.notes.length} note(s) - tap to open the report')}'}'),
-                        _cmpPanel(context, r),
-                      ],
-                    ),
-                    trailing: SizedBox(
-                      width: 118,
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          SizedBox(
-                            width: 66,
-                            child: TextField(
-                              controller: r.ctl,
-                              keyboardType: TextInputType.number,
-                              textAlign: TextAlign.center,
-                              decoration: InputDecoration(
-                                isDense: true,
-                                contentPadding:
-                                    const EdgeInsets.symmetric(horizontal: 4, vertical: 10),
-                                hintText: _batchAutoOf(r)?.toString() ?? tr('الصح'),
-                                hintStyle: const TextStyle(fontSize: 13),
-                                border: const OutlineInputBorder(),
-                                filled: match != null,
-                                fillColor: match == null
-                                    ? null
-                                    : (match ? _tintBg(context, Colors.green, strong: true) : _tintBg(context, Colors.red, strong: true)),
-                              ),
-                              onChanged: (v) {
-                                saveMState(results);
-                                setState(() {});
-                              },
-                            ),
-                          ),
-                          PopupMenuButton<String>(
-                            tooltip: tr('المزيد'),
-                            padding: EdgeInsets.zero,
-                            onSelected: (v) {
-                              if (v == 'report') {
-                                openReport(r);
-                              } else if (v == 'open') {
-                                openPdf(r.openPath);
-                              } else if (v == 'share') {
-                                shareOne(r);
-                              } else if (v == 'recount') {
-                                recount(r);
-                              } else if (v == 'assign') {
-                                assignMachine(r);
-                              } else if (v == 'clear') {
-                                setVerdict(r, 0, toggle: false);
-                              }
-                            },
-                            itemBuilder: (_) => [
-                              PopupMenuItem(
-                                  value: 'report',
-                                  child: w.Text(_l(context, 'تقرير الإيصال', 'Receipt report'))),
-                              PopupMenuItem(
-                                  value: 'open',
-                                  child: w.Text(_l(context, 'فتح الملف', 'Open file'))),
-                              PopupMenuItem(
-                                  value: 'share',
-                                  enabled: r.newName != null && !r.excluded,
-                                  child: const Text('إرسال الملف')),
-                              PopupMenuItem(
-                                  value: 'assign', enabled: !busy, child: const Text('تحديد الماكينة')),
-                              PopupMenuItem(
-                                  value: 'recount', enabled: !busy, child: const Text('إعادة العد')),
-                              if (r.verdict != 0)
-                                const PopupMenuItem(value: 'clear', child: Text('إلغاء علامة صح/غلط')),
-                            ],
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-              );
-            }),
-        ],
-      ),
-    );
-  }
-}
-
-// ───────── إعدادات الماكينات من ملف إكسيل (النسخة العامة) ─────────
-String _cellText(ex.Data? d) {
-  final v = d?.value;
-  if (v == null) return '';
-  var t = v.toString().trim();
-  if (RegExp(r'^\d+\.0+$').hasMatch(t)) t = t.substring(0, t.indexOf('.'));
-  return t;
-}
-
-int? _cellInt(ex.Data? d) {
-  final t = _cellText(d);
-  return int.tryParse(t) ?? double.tryParse(t)?.toInt();
-}
-
-// بيقرا ملف الإعدادات (الماكينات / كلمات الوحدات / أكواد التاجر / تصحيح الأرقام). لو مفيش ملف الإعدادات فاضية.
-int _settingsStamp = 0; // آخر تعديل للملف عرفناه (بنكتبه أو بنقراه) علشان ما نعيدش تحميل نفس الملف
-
-int _fileStamp(File f) {
-  try {
-    return f.lastModifiedSync().millisecondsSinceEpoch;
-  } catch (_) {
-    return 0;
-  }
-}
-
-// قارئ xlsx بسيط وثابت (بيقرا الشيتات كنصوص) علشان أي ملف إعدادات يتقرا حتى لو اتحفظ من Excel / WPS
-String _xmlUnesc(String s) => s
-    .replaceAll('&lt;', '<')
-    .replaceAll('&gt;', '>')
-    .replaceAll('&quot;', '"')
-    .replaceAll('&apos;', "'")
-    .replaceAll('&amp;', '&');
-
-Map<String, List<List<String>>> _readXlsxSheets(List<int> bytes) {
-  final arc = ZipDecoder().decodeBytes(bytes);
-  String? text(String n) {
-    for (final f in arc.files) {
-      if (f.isFile && f.name == n) return utf8.decode(f.content as List<int>, allowMalformed: true);
-    }
-    return null;
-  }
-
-  final shared = <String>[];
-  final ss = text('xl/sharedStrings.xml');
-  if (ss != null) {
-    for (final si in RegExp(r'<si\b[^>]*?(?:/>|>.*?</si>)', dotAll: true).allMatches(ss)) {
-      final sb = StringBuffer();
-      for (final tm in RegExp(r'<t\b[^>]*?>(.*?)</t>', dotAll: true).allMatches(si.group(0)!)) {
-        sb.write(_xmlUnesc(tm.group(1)!));
-      }
-      shared.add(sb.toString());
-    }
-  }
-  final wb = text('xl/workbook.xml') ?? '';
-  final rels = text('xl/_rels/workbook.xml.rels') ?? '';
-  final relTarget = <String, String>{};
-  for (final m in RegExp(r'<Relationship\b[^>]*>').allMatches(rels)) {
-    final tag = m.group(0)!;
-    final id = RegExp(r'\bId="([^"]+)"').firstMatch(tag)?.group(1);
-    final tg = RegExp(r'\bTarget="([^"]+)"').firstMatch(tag)?.group(1);
-    if (id != null && tg != null) relTarget[id] = tg.startsWith('/') ? tg.substring(1) : 'xl/$tg';
-  }
-  final out = <String, List<List<String>>>{};
-  for (final sm in RegExp(r'<sheet\b[^>]*>').allMatches(wb)) {
-    final tag = sm.group(0)!;
-    final name = _xmlUnesc(RegExp(r'\bname="([^"]*)"').firstMatch(tag)?.group(1) ?? '');
-    final rid = RegExp(r'\br:id="([^"]+)"').firstMatch(tag)?.group(1);
-    final path = rid == null ? null : relTarget[rid];
-    final xml = path == null ? null : text(path);
-    if (xml == null || name.isEmpty) continue;
-    final rows = <List<String>>[];
-    for (final rm in RegExp(r'<row\b[^>]*?(?:/>|>.*?</row>)', dotAll: true).allMatches(xml)) {
-      final row = <String>[];
-      for (final cm in RegExp(r'<c\b[^>]*?(?:/>|>.*?</c>)', dotAll: true).allMatches(rm.group(0)!)) {
-        final cell = cm.group(0)!;
-        final open = RegExp(r'<c\b[^>]*?/?>').firstMatch(cell)!.group(0)!;
-        final ref = RegExp(r'\br="([A-Z]+)\d+"').firstMatch(open)?.group(1);
-        final ty = RegExp(r'\bt="([^"]*)"').firstMatch(open)?.group(1);
-        var v = '';
-        if (ty == 'inlineStr') {
-          final sb = StringBuffer();
-          for (final tm in RegExp(r'<t\b[^>]*?>(.*?)</t>', dotAll: true).allMatches(cell)) {
-            sb.write(_xmlUnesc(tm.group(1)!));
-          }
-          v = sb.toString();
-        } else {
-          final vm = RegExp(r'<v>(.*?)</v>', dotAll: true).firstMatch(cell);
-          if (vm != null) {
-            v = _xmlUnesc(vm.group(1)!);
-            if (ty == 's') {
-              final k = int.tryParse(v.trim());
-              v = (k != null && k >= 0 && k < shared.length) ? shared[k] : '';
-            }
-          }
-        }
-        v = v.trim();
-        if (RegExp(r'^\d+\.0+$').hasMatch(v)) v = v.substring(0, v.indexOf('.'));
-        final ci = ref == null ? row.length : _colNum(ref) - 1;
-        while (row.length <= ci) {
-          row.add('');
-        }
-        row[ci] = v;
-      }
-      rows.add(row);
-    }
-    out[name] = rows;
-  }
-  return out;
-}
-
-int? _intOfStr(String s) => int.tryParse(s) ?? double.tryParse(s)?.toInt();
-
-Future<void> loadSettingsFromExcel({bool force = false}) async {
-  try {
-    final f = File(settingsPath);
-    // الملف ما اتغيرش من آخر مرة والماكينات في الذاكرة: نفضل عليها (متضيعش اللي اتعلّمته)
-    if (!force && terminals.isNotEmpty && f.existsSync() && _fileStamp(f) == _settingsStamp) return;
-    if (!f.existsSync()) {
-      terminals.clear();
-      tidFix.clear();
-      merchantCodeMap.clear();
-      nameHints.clear();
-      rebuildTerminalIndexes();
-      return;
-    }
-    final sheets = _readXlsxSheets(f.readAsBytesSync());
-    List<List<String>> rowsOf(String name) {
-      final sh = sheets[name];
-      if (sh == null || sh.length < 2) return <List<String>>[];
-      return sh.skip(1).toList();
-    }
-
-    String cell(List<String> r, int i) => i < r.length ? r[i] : '';
-
-    final newTerms = <String, TerminalInfo>{};
-    for (final r in rowsOf('Terminals')) {
-      final order = _intOfStr(cell(r, 0));
-      final tid = cell(r, 1);
-      final xlRow = _intOfStr(cell(r, 2));
-      var name = cell(r, 3);
-      if (order == null || tid.isEmpty || xlRow == null) continue;
-      if (name.isEmpty) name = 'وحدة $xlRow';
-      newTerms[tid] = TerminalInfo(order, xlRow, name);
-    }
-
-    final newHints = <MapEntry<List<String>, int>>[];
-    for (final r in rowsOf('Name_Hints')) {
-      final row = _intOfStr(cell(r, 0));
-      final kws = cell(r, 1)
-          .split(RegExp(r'[,;،|]'))
-          .map((e) => e.trim().toUpperCase())
-          .where((e) => e.isNotEmpty)
-          .toList();
-      if (row != null && kws.isNotEmpty) newHints.add(MapEntry(kws, row));
-    }
-
-    final newMerch = <String, int>{};
-    for (final r in rowsOf('Merchant_Codes')) {
-      final code = cell(r, 0);
-      final row = _intOfStr(cell(r, 1));
-      if (code.isNotEmpty && row != null) newMerch[code] = row;
-    }
-
-    final newFix = <String, String>{};
-    for (final r in rowsOf('TID_Fixes')) {
-      final wrong = cell(r, 0);
-      final right = cell(r, 1);
-      if (wrong.isNotEmpty && right.isNotEmpty) newFix[wrong] = right;
-    }
-
-    // لو الشيت مفيهوش ماكينات وفي نسخة JSON محفوظة (من تعلّم سابق) نستخدمها
-    if (newTerms.isEmpty && File('${settingsPath}.json').existsSync()) {
-      _loadSettingsFromJson();
-      _settingsStamp = _fileStamp(f);
-      return;
-    }
-
-    terminals
-      ..clear()
-      ..addAll(newTerms);
-    nameHints
-      ..clear()
-      ..addAll(newHints);
-    merchantCodeMap
-      ..clear()
-      ..addAll(newMerch);
-    tidFix
-      ..clear()
-      ..addAll(newFix);
-    terminals.removeWhere((tid, _) =>
-        tid.length == 8 && merchantCodeMap.keys.any((k) => k.length >= 10 && k.contains(tid)));
-    rebuildTerminalIndexes();
-    _settingsStamp = _fileStamp(f);
-    _dbg('SETTINGS loaded: ${terminals.length} ماكينة، ${merchantCodeMap.length} كود تاجر');
-  } catch (e) {
-    _dbg('Excel load error: $e');
-    _loadSettingsFromJson();
-  }
-}
-
-// نسخة احتياطية: لو قراءة ملف الإكسيل فشلت بنقرا آخر إعدادات اتحفظت (JSON)
-void _loadSettingsFromJson() {
-  try {
-    final jf = File('${settingsPath}.json');
-    if (!jf.existsSync()) return;
-    final m = jsonDecode(jf.readAsStringSync()) as Map<String, dynamic>;
-    final newTerms = <String, TerminalInfo>{};
-    for (final t in (m['terminals'] as List? ?? [])) {
-      newTerms[t['tid'].toString()] =
-          TerminalInfo(t['o'] as int, t['row'] as int, t['name'].toString());
-    }
-    terminals
-      ..clear()
-      ..addAll(newTerms);
-    nameHints
-      ..clear()
-      ..addAll([
-        for (final h in (m['hints'] as List? ?? []))
-          MapEntry(List<String>.from(h['kws'] as List), h['row'] as int)
-      ]);
-    merchantCodeMap
-      ..clear()
-      ..addAll({
-        for (final e in ((m['merchants'] as Map?) ?? {}).entries) e.key.toString(): e.value as int
-      });
-    tidFix
-      ..clear()
-      ..addAll({
-        for (final e in ((m['fixes'] as Map?) ?? {}).entries) e.key.toString(): e.value.toString()
-      });
-    rebuildTerminalIndexes();
-  } catch (e) {
-    _dbg('json load error: $e');
-  }
-}
-
-// حفظ الإعدادات = حفظ السجل (المصدر الأساسي)
-bool saveSettingsToExcel() {
-  saveRegistry();
-  return true;
-}
-
-// تصدير نسخة إكسيل احتياطية من الماكينات اللي ليها TID
-bool exportSettingsToExcel() {
-  try {
-    final f = File(settingsPath);
-    f.parent.createSync(recursive: true);
-    final excel = ex.Excel.createExcel();
-    final order = terminals.entries.toList()..sort((a, b) => a.value.orderNum.compareTo(b.value.orderNum));
-    // الورقة الأساسية: كل سطور السجل بترتيبها (بما فيها المحجوز والإجازة)
-    excel.appendRow('Machines', <ex.CellValue?>[
-      ex.TextCellValue('Order'),
-      ex.TextCellValue('TID'),
-      ex.TextCellValue('Unit_Name'),
-      ex.TextCellValue('Merchant_ID'),
-      ex.TextCellValue('Status'),
-    ]);
-    for (var i = 0; i < registry.length; i++) {
-      final m = registry[i];
-      excel.appendRow('Machines', <ex.CellValue?>[
-        ex.IntCellValue(i + 1),
-        ex.TextCellValue(m.tid),
-        ex.TextCellValue(m.unit),
-        ex.TextCellValue(m.merchant),
-        ex.TextCellValue(m.status),
-      ]);
-    }
-    excel.appendRow('Terminals', <ex.CellValue?>[
-      ex.TextCellValue('Order'),
-      ex.TextCellValue('TID'),
-      ex.TextCellValue('Row'),
-      ex.TextCellValue('Unit_Name'),
-    ]);
-    for (final e in order) {
-      excel.appendRow('Terminals', <ex.CellValue?>[
-        ex.IntCellValue(e.value.orderNum),
-        ex.TextCellValue(e.key),
-        ex.IntCellValue(e.value.excelRow),
-        ex.TextCellValue(e.value.unitName),
-      ]);
-    }
-    excel.appendRow('Name_Hints', <ex.CellValue?>[ex.TextCellValue('Row'), ex.TextCellValue('Keywords')]);
-    for (final h in nameHints) {
-      excel.appendRow('Name_Hints', <ex.CellValue?>[ex.IntCellValue(h.value), ex.TextCellValue(h.key.join(','))]);
-    }
-    excel.appendRow('Merchant_Codes', <ex.CellValue?>[ex.TextCellValue('Merchant_Code'), ex.TextCellValue('Row')]);
-    for (final e in merchantCodeMap.entries) {
-      excel.appendRow('Merchant_Codes', <ex.CellValue?>[ex.TextCellValue(e.key), ex.IntCellValue(e.value)]);
-    }
-    excel.appendRow('TID_Fixes', <ex.CellValue?>[ex.TextCellValue('Wrong_TID'), ex.TextCellValue('Correct_TID')]);
-    for (final e in tidFix.entries) {
-      excel.appendRow('TID_Fixes', <ex.CellValue?>[ex.TextCellValue(e.key), ex.TextCellValue(e.value)]);
-    }
-    try {
-      excel.delete('Sheet1');
-    } catch (_) {}
-    try {
-      File('${settingsPath}.json').writeAsStringSync(jsonEncode({
-        'terminals': [
-          for (final e in order)
-            {'o': e.value.orderNum, 'tid': e.key, 'row': e.value.excelRow, 'name': e.value.unitName}
-        ],
-        'hints': [
-          for (final h in nameHints) {'row': h.value, 'kws': h.key}
-        ],
-        'merchants': merchantCodeMap,
-        'fixes': tidFix,
-      }));
-    } catch (_) {}
-    final bytes = excel.save();
-    if (bytes == null) return false;
-    f.writeAsBytesSync(bytes);
-    _settingsStamp = _fileStamp(f);
-    return true;
-  } catch (e) {
-    _dbg('settings save error: $e');
-    return false;
-  }
-}
-
-// قالب شيت النتيجة الفاضي (عناوين بس) لو مفيش قالب مضاف للتطبيق ولا في الفولدر
-List<int>? _blankTemplateBytes() {
-  try {
-    final e = ex.Excel.createExcel();
-    final name = e.getDefaultSheet() ?? 'Sheet1';
-    e.appendRow(name, <ex.CellValue?>[
-      null,
-      ex.TextCellValue('الوحدة'),
-      ex.TextCellValue('عدد الماكينات'),
-      ex.TextCellValue('المبلغ'),
-      ex.TextCellValue('كاش'),
-      ex.TextCellValue('الإجمالي'),
-    ]);
-    return e.save();
-  } catch (_) {
-    return null;
-  }
-}
-
-// بيتنده أول ما التطبيق يفتح (ولما يرجع من شاشة الإذن): بينزّل شيت الإعدادات وشيت النتيجة تلقائي ويحمّل الإعدادات
-Future<void> prepareDefaultFiles() async {
-  try {
-    if (await Permission.manageExternalStorage.isGranted) {
-      await ensureDefaultFiles();
-      await loadRegistry(); // بعد الإذن بس، علشان ما نعتبرش السجل فاضي غلط
-    }
-  } catch (_) {}
-}
-
-// أول مرة: بينسخ ملفي الإعدادات والقالب (المرفوعين مع المشروع) لمجلد التطبيق لو مش موجودين
-Future<void> ensureDefaultFiles() async {
-  try {
-    Directory(baseDir).createSync(recursive: true);
-    final tp = File('$baseDir/template.xlsx');
-    if (!tp.existsSync()) {
-      try {
-        final d = await rootBundle.load('assets/template.xlsx');
-        tp.writeAsBytesSync(d.buffer.asUint8List());
-      } catch (_) {
-        final b = _blankTemplateBytes();
-        if (b != null) {
-          try {
-            tp.writeAsBytesSync(b);
-          } catch (_) {}
-        }
-      }
-    }
-  } catch (e) {
-    _dbg('default files error: $e');
-  }
-}
-
-// بيعمل ملف الإعدادات فاضي (بالعناوين بس) لو مش موجود، عشان المستخدم يملاه
-Future<bool> ensureSettingsFile() async {
-  try {
-    await ensureDefaultFiles();
-    final f = File(settingsPath);
-    if (f.existsSync()) return true;
-    f.parent.createSync(recursive: true);
-    final excel = ex.Excel.createExcel();
-    void addSheet(String name, List<String> rows) {
-      for (final line in rows) {
-        excel.appendRow(name, <ex.CellValue?>[for (final c in line.split('|')) ex.TextCellValue(c)]);
-      }
-    }
-
-    addSheet('Terminals', ['Order|TID|Row|Unit_Name']);
-    addSheet('Name_Hints', ['Row|Keywords']);
-    addSheet('Merchant_Codes', ['Merchant_Code|Row']);
-    addSheet('TID_Fixes', ['Wrong_TID|Correct_TID']);
-    addSheet('README', [
-      'Terminals: Order = رقم الماكينة (1,2,3...) | TID = رقم الترمنل المكتوب على الإيصال | Row = رقم صف الوحدة في ملف الإكسيل | Unit_Name = اسم الوحدة',
-      'Name_Hints: كلمات (بالإنجليزي، مفصولة بفاصلة) لو ظهرت في الإيصال تتعرف الوحدة',
-      'Merchant_Codes: كود التاجر -> رقم الصف',
-      'TID_Fixes: رقم ترمنل بتقرأه OCR غلط -> الرقم الصح',
-    ]);
-    try {
-      excel.delete('Sheet1');
-    } catch (_) {}
-    final bytes = excel.save();
-    if (bytes == null) return false;
-    f.writeAsBytesSync(bytes);
-    return true;
-  } catch (e) {
-    _dbg('settings create error: $e');
-    return false;
-  }
-}
-
-// بيفتح شاشة إدارة الماكينات (من ⋮ بس)
-Future<void> openSettingsFile(BuildContext context) => openMachinesManager(context);
-
-Future<void> openMachinesManager(BuildContext context) async {
-  if (homeBusyG || machBusyG || chainRunning) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('استنى لحد ما الفحص يخلص أو وقّفه الأول.')),
-    );
-    return;
-  }
-  registryDirty = false;
-  await Navigator.push(context, MaterialPageRoute(builder: (_) => const MachinesManagePage()));
-  if (registryDirty) {
-    registryDirty = false;
-    registryRev.value++;
-  }
-}
-
-// استيراد احتياطي من ملف A2R_Settings.xlsx: بيستبدل السجل كله
-Future<bool> importRegistryFromExcel() async {
-  try {
-    final sheets = _readXlsxSheets(File(settingsPath).readAsBytesSync());
-    final ms = sheets['Machines'];
-    if (ms != null && ms.length >= 2) {
-      final rows = <MachineRow>[];
-      final used = <String>{};
-      String c(List<String> r, int i) => i < r.length ? r[i].trim() : '';
-      for (final r in ms.skip(1)) {
-        final t = _cleanTid(c(r, 1));
-        final tid = (t != null && used.add(t)) ? t : '';
-        final unit = c(r, 2);
-        final mer = c(r, 3).replaceAll(RegExp(r'\D'), '');
-        if (tid.isEmpty && unit.isEmpty && mer.isEmpty) continue;
-        rows.add(MachineRow(
-          tid: tid,
-          unit: unit,
-          merchant: mer,
-          status: c(r, 4) == 'off' ? 'off' : 'active',
-          lockName: unit.isNotEmpty,
-          lockMerch: mer.isNotEmpty,
-        ));
-      }
-      if (rows.isNotEmpty) {
-        registry
-          ..clear()
-          ..addAll(rows);
-        rebuildFromRegistry();
-        saveRegistry();
-        return true;
-      }
-    }
-  } catch (e) {
-    _dbg('import Machines sheet error: $e');
-  }
-  await loadSettingsFromExcel(force: true);
-  if (terminals.isEmpty) {
-    rebuildFromRegistry(); // القارئ القديم مسح الفهارس: نرجّعها من السجل
-    return false;
-  }
-  registry.clear();
-  final byNum = terminals.entries.toList()
-    ..sort((a, b) => a.value.orderNum.compareTo(b.value.orderNum));
-  for (final e in byNum) {
-    var mc = '';
-    for (final k in merchantCodeMap.entries) {
-      if (k.value == e.value.excelRow) {
-        mc = k.key;
-        break;
-      }
-    }
-    registry.add(MachineRow(
-      tid: e.key,
-      unit: e.value.unitName,
-      merchant: mc,
-      lockName: true,
-      lockMerch: mc.isNotEmpty,
-    ));
-  }
-  rebuildFromRegistry();
-  saveRegistry();
-  return true;
-}
-
-String _flagText(String f) => f == 'new-unit'
-    ? '⚠️ Merchant ID مش مطابق لأي وحدة - راجعه'
-    : f == 'no-merchant'
-        ? '⚠️ Merchant ID مش مقروء - مش معروف تبع أنهي وحدة'
-        : f == 'by-name'
-            ? '⚠️ اتملت من مكان محجوز بالاسم فقط - اتأكد'
-            : '';
-
-String? _cleanTid(String raw) {
-  var d = raw.replaceAll(RegExp(r'\D'), '');
-  if (d.length > 8) d = d.substring(d.length - 8);
-  return d.length == 8 ? d : null;
-}
-
-// خانة Merchant ID: بتكتب فيها عادي، وكمان لما تدوس عليها بتظهر قايمة بكل الـ Merchant IDs المسجلة (مع اسم الوحدة)
-Widget _merchantField(TextEditingController c, String label) {
-  final opts = <String, String>{};
-  for (final r in registry) {
-    if (r.merchant.isNotEmpty) opts.putIfAbsent(r.merchant, () => r.unit);
-  }
-  return Autocomplete<String>(
-    initialValue: TextEditingValue(text: c.text),
-    optionsBuilder: (v) {
-      final q = v.text.replaceAll(RegExp(r'\D'), '');
-      return opts.keys.where((k) => q.isEmpty || k.contains(q));
-    },
-    onSelected: (o) => c.text = o,
-    fieldViewBuilder: (ctx, tc, fn, onSubmit) => TextField(
-      controller: tc,
-      focusNode: fn,
-      keyboardType: TextInputType.number,
-      onChanged: (v) => c.text = v,
-      decoration: InputDecoration(
-        labelText: label,
-        suffixIcon: opts.isEmpty ? null : const Icon(Icons.arrow_drop_down),
-      ),
-    ),
-    optionsViewBuilder: (ctx, onSelected, options) => Align(
-      alignment: Alignment.topLeft,
-      child: Material(
-        elevation: 4,
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxHeight: 220, maxWidth: 300),
-          child: ListView(
-            padding: EdgeInsets.zero,
-            shrinkWrap: true,
-            children: [
-              for (final o in options)
-                ListTile(
-                  dense: true,
-                  title: w.Text(o, textDirection: TextDirection.ltr),
-                  subtitle: w.Text(opts[o] ?? ''),
-                  onTap: () => onSelected(o),
-                ),
-            ],
-          ),
-        ),
-      ),
-    ),
-  );
-}
-
-class MachinesManagePage extends StatefulWidget {
-  const MachinesManagePage({super.key});
-
-  @override
-  State<MachinesManagePage> createState() => _MachinesManagePageState();
-}
-
-class _MachinesManagePageState extends State<MachinesManagePage> {
-  void _commit() {
-    registryDirty = true;
-    rebuildFromRegistry();
-    saveRegistry();
-    if (mounted) setState(() {});
-  }
-
-  void _snack(String m) => ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: w.Text(m)));
-
-  bool _tidTaken(String tid, MachineRow except) => registry.any((x) => !identical(x, except) && x.tid == tid);
-
-  // ───── تعديل سطر ─────
-  Future<void> _edit(int i) async {
-    final m = registry[i];
-    final tid = TextEditingController(text: m.tid);
-    final name = TextEditingController(text: m.unit);
-    final mer = TextEditingController(text: m.merchant);
-    var off = m.status == 'off';
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setS) => AlertDialog(
-          title: w.Text('ماكينة ${i + 1}'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                TextField(
-                  controller: tid,
-                  keyboardType: TextInputType.number,
-                  decoration: InputDecoration(labelText: tr('Terminal ID (فاضي = مكان محجوز)')),
-                ),
-                const SizedBox(height: 8),
-                TextField(
-                  controller: name,
-                  textDirection: TextDirection.rtl,
-                  decoration: InputDecoration(labelText: tr('اسم الوحدة')),
-                ),
-                const SizedBox(height: 8),
-                _merchantField(mer, tr('Merchant ID')),
-                SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('إجازة (مش بتتحسب ناقصة)'),
-                  value: off,
-                  onChanged: (v) => setS(() => off = v),
-                ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')),
-            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('حفظ')),
-          ],
-        ),
-      ),
-    );
-    final tRaw = tid.text, nRaw = name.text.trim(), mRaw = mer.text.replaceAll(RegExp(r'\D'), '');
-    tid.dispose();
-    name.dispose();
-    mer.dispose();
-    if (ok != true) return;
-    String newTid = '';
-    if (tRaw.trim().isNotEmpty) {
-      final t = _cleanTid(tRaw);
-      if (t == null) {
-        _snack('Terminal ID لازم 8 أرقام.');
-        return;
-      }
-      if (_tidTaken(t, m)) {
-        _snack('الـ Terminal ID ده مسجل في ماكينة تانية.');
-        return;
-      }
-      newTid = t;
-    }
-    if (nRaw != m.unit) {
-      m.unit = nRaw;
-      m.lockName = nRaw.isNotEmpty; // اتعدّل يدوي: الفحص ما يغيّرهوش
-    }
-    if (mRaw != m.merchant) {
-      m.merchant = mRaw;
-      m.lockMerch = mRaw.isNotEmpty;
-    }
-    m.tid = newTid;
-    m.status = off ? 'off' : 'active';
-    m.flag = '';
-    m.auto = false;
-    _commit();
-  }
-
-  Future<void> _delete(int i) async {
-    final m = registry[i];
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: w.Text('مسح ماكينة ${i + 1}؟'),
-        content: const Text('اللي بعدها هيتزحزح رقمه. الأسماء القديمة للصور هتتحدث في الفحص الجاي.'),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')),
-          FilledButton(
-            style: FilledButton.styleFrom(backgroundColor: Colors.red),
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('مسح'),
-          ),
-        ],
-      ),
-    );
-    if (ok != true) return;
-    registry.remove(m);
-    _commit();
-  }
-
-  // ───── إضافة ماكينة (محجوزة) في مكان معين ─────
-  Future<void> _addAt() async {
-    final pos = TextEditingController(text: '${registry.length + 1}');
-    final name = TextEditingController();
-    final mer = TextEditingController();
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('إضافة ماكينة في مكان معين'),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(
-                controller: pos,
-                keyboardType: TextInputType.number,
-                decoration: InputDecoration(labelText: tr('في أنهي رقم؟ (اللي بعده هيتزحزح)')),
-              ),
-              const SizedBox(height: 8),
-              TextField(
-                controller: name,
-                textDirection: TextDirection.rtl,
-                decoration: InputDecoration(labelText: tr('اسم الوحدة')),
-              ),
-              const SizedBox(height: 8),
-              _merchantField(mer, tr('Merchant ID (ده اللي بيربطها بالوحدة)')),
-              const SizedBox(height: 8),
-              const Text('هتفضل محجوزة (من غير Terminal ID) لحد ما تظهر في فحص بنفس الـ Merchant ID فتتسجل لوحدها.',
-                  style: TextStyle(fontSize: 12)),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')),
-          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('إضافة')),
-        ],
-      ),
-    );
-    final p = int.tryParse(pos.text.trim()) ?? registry.length + 1;
-    final n = name.text.trim();
-    final d = mer.text.replaceAll(RegExp(r'\D'), '');
-    pos.dispose();
-    name.dispose();
-    mer.dispose();
-    if (ok != true) return;
-    if (n.isEmpty && d.isEmpty) {
-      _snack('اكتب اسم الوحدة أو الـ Merchant ID.');
-      return;
-    }
-    final at = (p - 1).clamp(0, registry.length);
-    registry.insert(at, MachineRow(unit: n, merchant: d, lockName: n.isNotEmpty, lockMerch: d.isNotEmpty));
-    _commit();
-    _snack('اتضافت ماكينة محجوزة رقم ${at + 1}');
-  }
-
-  // ───── لصق عمود واحد (سطر لكل ماكينة بالترتيب) ─────
-  Future<void> _pasteColumn(String kind) async {
-    final title = kind == 'tid' ? 'لصق Terminal IDs' : kind == 'merchant' ? 'لصق Merchant IDs' : 'لصق أسامي الوحدات';
-    final txt = TextEditingController();
-    final start = TextEditingController(text: '1');
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(title),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(
-                controller: start,
-                keyboardType: TextInputType.number,
-                decoration: InputDecoration(labelText: tr('ابدأ من ماكينة رقم')),
-              ),
-              const SizedBox(height: 8),
-              TextField(
-                controller: txt,
-                maxLines: 8,
-                textDirection: kind == 'name' ? TextDirection.rtl : TextDirection.ltr,
-                decoration: InputDecoration(
-                  hintText: tr('سطر لكل ماكينة'),
-                  border: const OutlineInputBorder(),
-                ),
-              ),
-              Align(
-                alignment: AlignmentDirectional.centerStart,
-                child: TextButton.icon(
-                  icon: const Icon(Icons.paste, size: 18),
-                  label: const Text('لصق من الحافظة'),
-                  onPressed: () async {
-                    final d = await Clipboard.getData('text/plain');
-                    if (d?.text != null) txt.text = d!.text!;
+                          : (match
+                                ? _tintBg(context, Colors.green)
+                                : (soft
+                                      ? _tintBg(context, Colors.amber)
+                                      : _tintBg(context, Colors.red))));
+                return Dismissible(
+                  key: ObjectKey(r),
+                  confirmDismiss: (dir) async {
+                    HapticFeedback.lightImpact();
+                    setVerdict(
+                      r,
+                      dir == DismissDirection.startToEnd ? 1 : -1,
+                      toggle: false,
+                    );
+                    return false;
                   },
-                ),
-              ),
-              const Text('السطر الفاضي بيتخطّى (الماكينة بتفضل زي ما هي). لو العمود أطول من القايمة بيتضاف سطور جديدة.',
-                  style: TextStyle(fontSize: 12)),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')),
-          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('تطبيق')),
-        ],
-      ),
-    );
-    final text = txt.text;
-    final s = (int.tryParse(start.text.trim()) ?? 1).clamp(1, registry.length + 1);
-    txt.dispose();
-    start.dispose();
-    if (ok != true) return;
-    final lines = text.split(RegExp(r'\r?\n'));
-    while (lines.isNotEmpty && lines.last.trim().isEmpty) {
-      lines.removeLast();
-    }
-    var idx = s - 1, done = 0, bad = 0;
-    for (final line in lines) {
-      final cur = idx++;
-      final raw = line.trim();
-      if (raw.isEmpty) continue;
-      // لو اتنسخ من إكسيل بأكتر من عمود: ناخد أول خلية
-      final v = raw.contains('\t') ? raw.split('\t').first.trim() : raw;
-      if (v.isEmpty) continue;
-      String? val;
-      if (kind == 'tid') {
-        val = _cleanTid(v);
-      } else if (kind == 'merchant') {
-        final d = v.replaceAll(RegExp(r'\D'), '');
-        val = d.isEmpty ? null : d;
-      } else {
-        val = v;
-      }
-      if (val == null) {
-        bad++;
-        continue;
-      }
-      while (registry.length <= cur) {
-        registry.add(MachineRow());
-      }
-      final m = registry[cur];
-      if (kind == 'tid') {
-        if (_tidTaken(val, m)) {
-          bad++;
-          continue;
-        }
-        m.tid = val;
-        m.auto = false;
-      } else if (kind == 'merchant') {
-        m.merchant = val;
-        m.lockMerch = true;
-      } else {
-        m.unit = val;
-        m.lockName = true;
-      }
-      m.flag = '';
-      done++;
-    }
-    _commit();
-    _snack('اتلصق $done${bad > 0 ? ' • اتخطّى $bad (رقم غلط أو مكرر)' : ''}');
-  }
-
-  // ───── إكسيل احتياطي ─────
-  Future<void> _exportExcel() async {
-    if (!exportSettingsToExcel()) {
-      _snack('مقدرتش أعمل الملف.');
-      return;
-    }
-    await Share.shareXFiles([XFile(settingsPath)], text: 'نسخة احتياطية: ماكينات A2R');
-  }
-
-  Future<void> _importExcel() async {
-    final yes = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('استيراد من إكسيل'),
-        content: const Text('القايمة الحالية كلها هتتستبدل بالموجود في الملف. تكمّل؟'),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('لا')),
-          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('كمّل')),
-        ],
-      ),
-    );
-    if (yes != true) return;
-    try {
-      final result = await FilePicker.pickFiles(type: FileType.custom, allowedExtensions: ['xlsx']);
-      if (result.isEmpty) return;
-      final p = result.first.path;
-      if (p == null) return;
-      if (p != settingsPath) File(p).copySync(settingsPath);
-      final ok = await importRegistryFromExcel();
-      _snack(ok ? 'اتستورد ${registry.length} ماكينة.' : 'الملف مفيهوش ماكينات.');
-      if (mounted) setState(() {});
-    } catch (e) {
-      _dbg('import excel error: $e');
-      _snack('فشل الاستيراد.');
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    AppSettings.of(context);
-    final cs = Theme.of(context).colorScheme;
-    final flagged = registry.where((m) => m.flag.isNotEmpty).length;
-    final reserved = registry.where((m) => m.reserved).length;
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('إدارة الماكينات'),
-        actions: [
-          PopupMenuButton<String>(
-            onSelected: (v) {
-              if (v == 'export') _exportExcel();
-              if (v == 'import') _importExcel();
-            },
-            itemBuilder: (_) => const [
-              PopupMenuItem(value: 'export', child: Text('تصدير نسخة إكسيل (احتياطي)')),
-              PopupMenuItem(value: 'import', child: Text('استيراد من إكسيل')),
-            ],
-          ),
-        ],
-      ),
-      body: SafeArea(
-        child: Column(
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(8, 8, 8, 0),
-              child: Wrap(
-                spacing: 6,
-                runSpacing: 6,
-                children: [
-                  _mini(Icons.pin, 'لصق Terminal IDs', () => _pasteColumn('tid')),
-                  _mini(Icons.badge_outlined, 'لصق Merchant IDs', () => _pasteColumn('merchant')),
-                  _mini(Icons.drive_file_rename_outline, 'لصق الأسامي', () => _pasteColumn('name')),
-                  _mini(Icons.add_location_alt_outlined, 'إضافة في مكان معين', _addAt, filled: true),
-                ],
-              ),
-            ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: w.Text(
-                      '${registry.length} ماكينة • ${rowNames.length} وحدة • $reserved محجوزة'
-                      '${flagged > 0 ? ' • $flagged للمراجعة' : ''}',
-                      style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                  background: Container(
+                    color: _tintBg(context, Colors.green, strong: true),
+                    alignment: AlignmentDirectional.centerStart,
+                    padding: const EdgeInsets.symmetric(horizontal: 20),
+                    child: const Text(
+                      'صح ✓',
+                      style: TextStyle(fontWeight: FontWeight.bold),
                     ),
                   ),
-                ],
-              ),
-            ),
-            if (registryWarnings.isNotEmpty)
-              Container(
-                margin: const EdgeInsets.fromLTRB(8, 0, 8, 6),
-                padding: const EdgeInsets.all(10),
-                decoration: BoxDecoration(
-                  color: const Color(0x26FF9800),
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(color: Colors.orange),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    for (final t in registryWarnings.take(6)) Text('• $t', style: const TextStyle(fontSize: 12)),
-                    if (registryWarnings.length > 6)
-                      Text('... و${registryWarnings.length - 6} تنبيه تاني', style: const TextStyle(fontSize: 12)),
-                    Align(
-                      alignment: AlignmentDirectional.centerEnd,
-                      child: TextButton(
-                        onPressed: () => setState(registryWarnings.clear),
-                        child: const Text('تمام'),
-                      ),
+                  secondaryBackground: Container(
+                    color: _tintBg(context, Colors.red, strong: true),
+                    alignment: AlignmentDirectional.centerEnd,
+                    padding: const EdgeInsets.symmetric(horizontal: 20),
+                    child: const Text(
+                      'غلط ✗',
+                      style: TextStyle(fontWeight: FontWeight.bold),
                     ),
-                  ],
-                ),
-              ),
-            Expanded(
-              child: registry.isEmpty
-                  ? const Center(
-                      child: Padding(
-                        padding: EdgeInsets.all(24),
-                        child: Text('القايمة فاضية. اعمل فحص أول أو الصق البيانات من فوق.',
-                            textAlign: TextAlign.center),
-                      ),
-                    )
-                  : ReorderableListView.builder(
-                      buildDefaultDragHandles: false,
-                      padding: const EdgeInsets.fromLTRB(8, 0, 8, 16),
-                      itemCount: registry.length,
-                      onReorder: (o, n) {
-                        if (n > o) n--;
-                        final m = registry.removeAt(o);
-                        m.unplaced = false;
-                        registry.insert(n, m);
-                        _commit();
-                      },
-                      itemBuilder: (_, i) {
-                        final m = registry[i];
-                        final ft = _flagText(m.flag);
-                        return Card(
-                          key: ObjectKey(m),
-                          margin: const EdgeInsets.symmetric(vertical: 3),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(12),
-                            side: BorderSide(color: _unitColor(m.row), width: 1.5),
+                  ),
+                  child: TweenAnimationBuilder<Color?>(
+                    tween: ColorTween(
+                      end:
+                          cardTint ??
+                          Theme.of(context).colorScheme.surfaceContainerLow,
+                    ),
+                    duration: const Duration(milliseconds: 350),
+                    builder: (context, cardCol, _) => Card(
+                      margin: const EdgeInsets.symmetric(vertical: 2),
+                      clipBehavior: Clip.antiAlias,
+                      color: cardCol,
+                      child: AnimatedContainer(
+                        duration: const Duration(milliseconds: 350),
+                        decoration: BoxDecoration(
+                          border: BorderDirectional(
+                            start: BorderSide(color: stripColor, width: 4),
                           ),
-                          child: ListTile(
-                            onTap: () => _edit(i),
-                            leading: CircleAvatar(
-                              backgroundColor: _unitColor(m.row),
-                              foregroundColor: Colors.white,
-                              child: w.Text('${i + 1}'),
+                        ),
+                        child: InkWell(
+                          onTap: () => openReport(r),
+                          child: Padding(
+                            padding: const EdgeInsetsDirectional.fromSTEB(
+                              12,
+                              5,
+                              4,
+                              5,
                             ),
-                            title: w.Text(
-                              m.reserved ? tr('محجوزة (لسه من غير Terminal ID)') : m.tid,
-                              textDirection: m.reserved ? null : TextDirection.ltr,
-                              style: TextStyle(
-                                  fontWeight: FontWeight.bold,
-                                  color: m.reserved ? cs.onSurfaceVariant : null),
-                            ),
-                            subtitle: w.Text(
-                              '${m.unit.isEmpty ? tr('من غير اسم') : m.unit}'
-                              '${m.merchant.isEmpty ? '' : '\nMerchant: ${m.merchant}'}'
-                              '${m.status == 'off' ? '\n${tr('🏖 إجازة')}' : ''}'
-                              '${ft.isEmpty ? '' : '\n${tr(ft)}'}',
-                              style: const TextStyle(fontSize: 12),
-                            ),
-                            isThreeLine: true,
-                            trailing: Row(
-                              mainAxisSize: MainAxisSize.min,
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.center,
                               children: [
-                                if (m.flag.isNotEmpty)
-                                  IconButton(
-                                    tooltip: tr('تمام، سيب التنبيه'),
-                                    icon: const Icon(Icons.check_circle_outline, color: Colors.orange),
-                                    onPressed: () {
-                                      m.flag = '';
-                                      _commit();
-                                    },
+                                Expanded(
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      _mTitle(context, r),
+                                      const SizedBox(height: 2),
+                                      _mSubtitle(context, r, busy),
+                                    ],
                                   ),
-                                IconButton(
-                                  tooltip: tr('مسح'),
-                                  icon: const Icon(Icons.delete_outline),
-                                  onPressed: () => _delete(i),
                                 ),
-                                ReorderableDragStartListener(
-                                  index: i,
-                                  child: const Padding(
-                                    padding: EdgeInsets.all(6),
-                                    child: Icon(Icons.drag_handle),
+                                SizedBox(
+                                  width: 52,
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      PopupMenuButton<String>(
+                                        tooltip: tr('المزيد'),
+                                        padding: EdgeInsets.zero,
+                                        onSelected: (v) {
+                                          if (v == 'report') {
+                                            openReport(r);
+                                          } else if (v == 'open') {
+                                            openPdf(r.openPath);
+                                          } else if (v == 'share') {
+                                            shareOne(r);
+                                          } else if (v == 'recount') {
+                                            recount(r);
+                                          } else if (v == 'recountSlow') {
+                                            recount(r, slow: true);
+                                          } else if (v == 'assign') {
+                                            assignMachine(r);
+                                          } else if (v == 'clear') {
+                                            setVerdict(r, 0, toggle: false);
+                                          }
+                                        },
+                                        itemBuilder: (_) => [
+                                          PopupMenuItem(
+                                            value: 'report',
+                                            child: w.Text(
+                                              _l(
+                                                context,
+                                                'تقرير الإيصال',
+                                                'Receipt report',
+                                              ),
+                                            ),
+                                          ),
+                                          PopupMenuItem(
+                                            value: 'open',
+                                            child: w.Text(
+                                              _l(
+                                                context,
+                                                'فتح الملف',
+                                                'Open file',
+                                              ),
+                                            ),
+                                          ),
+                                          PopupMenuItem(
+                                            value: 'share',
+                                            enabled:
+                                                r.newName != null &&
+                                                !r.excluded,
+                                            child: const Text('إرسال الملف'),
+                                          ),
+                                          PopupMenuItem(
+                                            value: 'assign',
+                                            enabled: !busy,
+                                            child: const Text('تحديد الماكينة'),
+                                          ),
+                                          PopupMenuItem(
+                                            value: 'recount',
+                                            enabled: !busy,
+                                            child: const Text('إعادة العد'),
+                                          ),
+                                          PopupMenuItem(
+                                            value: 'recountSlow',
+                                            enabled: !busy,
+                                            child: const Text(
+                                              'عدّ بالطريقة البطيئة',
+                                            ),
+                                          ),
+                                          if (r.verdict != 0)
+                                            const PopupMenuItem(
+                                              value: 'clear',
+                                              child: Text('إلغاء علامة صح/غلط'),
+                                            ),
+                                        ],
+                                      ),
+                                    ],
                                   ),
                                 ),
                               ],
                             ),
                           ),
-                        );
-                      },
+                        ),
+                      ),
                     ),
+                  ),
+                );
+              },
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+// ───────────────────── جدول المطابقة: الباتش × إيصالات الدفع ─────────────────────
+class ReconcilePage extends StatelessWidget {
+  const ReconcilePage({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        toolbarHeight: 54,
+        title: w.Text(
+          _l(context, 'جدول المطابقة', 'Reconciliation'),
+        ),
+        actions: const [HeaderButtons()],
+      ),
+      body: const _ReconcileBody(),
+    );
+  }
+}
+
+class _ReconcileBody extends StatefulWidget {
+  const _ReconcileBody();
+
+  @override
+  State<_ReconcileBody> createState() => _ReconcileBodyState();
+}
+
+class _ReconcileBodyState extends State<_ReconcileBody> {
+  bool onlyDiffs = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final nums = <int>{
+      ...batchAmtByNum.keys,
+      ...batchTxnByNum.keys,
+      ...machCountByNum.keys,
+    }.toList()..sort();
+
+    var okCount = 0;
+    var cntDiffCount = 0;
+    final rows = <Map<String, dynamic>>[];
+
+    for (final n in nums) {
+      final bAmt = batchAmtByNum[n];
+
+      final refCnt = batchTxnByNum[n];
+      final mCnt = machCountByNum[n];
+      final cntDiff = (refCnt != null && mCnt != null) ? (mCnt - refCnt) : null;
+      final cntBad = cntDiff != null && cntDiff != 0;
+
+      final anyBad = cntBad;
+      if (cntBad) cntDiffCount++;
+      if (!anyBad && cntDiff != null) okCount++;
+
+      if (onlyDiffs && !anyBad) continue;
+      rows.add({
+        'n': n,
+        'bAmt': bAmt,
+        'refCnt': refCnt,
+        'mCnt': mCnt,
+        'cntDiff': cntDiff,
+        'cntBad': cntBad,
+        'anyBad': anyBad,
+      });
+    }
+
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+          child: Row(
+            children: [
+              Expanded(
+                child: Wrap(
+                  spacing: 6,
+                  runSpacing: 4,
+                  children: [
+                    _flagChip(context, '✅ مطابق: $okCount', Colors.green),
+                    if (cntDiffCount > 0)
+                      _flagChip(
+                        context,
+                        '📄 فروق أعداد: $cntDiffCount',
+                        kReviewTone,
+                      ),
+                  ],
+                ),
+              ),
+              FilterChip(
+                label: Text(
+                  _l(context, 'الفروق فقط', 'Diffs only'),
+                  style: const TextStyle(fontSize: 12),
+                ),
+                selected: onlyDiffs,
+                onSelected: (v) => setState(() => onlyDiffs = v),
+              ),
+            ],
+          ),
+        ),
+        const Divider(height: 1),
+        Expanded(
+          child: rows.isEmpty
+              ? Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: w.Text(
+                      nums.isEmpty
+                          ? _l(
+                              context,
+                              'شغّل فحص التقفيل أو إيصالات الدفع الأول علشان تظهر المقارنة.',
+                              'Run Closing or Payment Receipts scan first to see the comparison.',
+                            )
+                          : _l(
+                              context,
+                              'مفيش فروق — كله مطابق ✓',
+                              'No differences — all matched ✓',
+                            ),
+                      textAlign: TextAlign.center,
+                      style: TextStyle(color: cs.onSurfaceVariant),
+                    ),
+                  ),
+                )
+              : ListView.builder(
+                  padding: const EdgeInsets.all(8),
+                  itemCount: rows.length,
+                  itemBuilder: (c, i) {
+                    final r = rows[i];
+                    final n = r['n'] as int;
+                    final tid = numToTid[n];
+                    final unit = tid != null ? terminals[tid]?.unitName : null;
+                    final bAmt = r['bAmt'] as double?;
+                    final refCnt = r['refCnt'] as int?;
+                    final mCnt = r['mCnt'] as int?;
+                    final cntDiff = r['cntDiff'] as int?;
+                    final cntBad = r['cntBad'] as bool;
+                    final anyBad = r['anyBad'] as bool;
+
+                    return Card(
+                      margin: const EdgeInsets.symmetric(vertical: 3),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                        side: BorderSide(
+                          color: anyBad
+                              ? _tone(context, Colors.red)
+                              : cs.outlineVariant,
+                          width: anyBad ? 1.5 : 1.0,
+                        ),
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.all(10),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: w.Text(
+                                    '${machineLabel(n, unit)}${tid != null ? '  ($tid)' : ''}',
+                                    style: const TextStyle(
+                                      fontWeight: FontWeight.bold,
+                                      fontSize: 14,
+                                    ),
+                                  ),
+                                ),
+                                Icon(
+                                  anyBad
+                                      ? Icons.warning_amber
+                                      : Icons.check_circle,
+                                  size: 20,
+                                  color: anyBad
+                                      ? _tone(context, Colors.red)
+                                      : _tone(context, Colors.green),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 6),
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: w.Text(
+                                    'الباتش: ${bAmt != null ? _fmtMoney(bAmt) : '—'}',
+                                    style: const TextStyle(fontSize: 12.5),
+                                  ),
+                                ),
+                                Expanded(
+                                  child: w.Text(
+                                    'معاملات الباتش: ${refCnt ?? '—'}\n'
+                                    'إيصالات الدفع: ${mCnt ?? '—'}',
+                                    style: const TextStyle(fontSize: 12.5),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            if (cntBad) ...[
+                              const SizedBox(height: 6),
+                              Wrap(
+                                spacing: 6,
+                                runSpacing: 4,
+                                children: [
+                                  if (cntBad)
+                                    _flagChip(
+                                      context,
+                                      '📄 فرق عدد: ${cntDiff! > 0 ? '+' : ''}$cntDiff إيصال',
+                                      kReviewTone,
+                                    ),
+                                ],
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                    );
+                  },
+                ),
+        ),
+      ],
+    );
+  }
+}
+
+// ───────────────────── شاشة إدارة الماكينات (سجل الماكينات اللي اتعلّمت من الإيصالات) ─────────────────────
+String _flagText(String f) => f == 'new-unit'
+    ? '⚠️ Merchant ID مش مطابق لأي وحدة - راجعه'
+    : f == 'no-merchant'
+    ? '⚠️ Merchant ID مش مقروء - مش معروف تبع أنهي وحدة'
+    : f == 'by-name'
+    ? '⚠️ اتملت من مكان محجوز بالاسم فقط - اتأكد'
+    : '';
+
+class MachinesManagerPage extends StatefulWidget {
+  const MachinesManagerPage({super.key});
+
+  @override
+  State<MachinesManagerPage> createState() => _MachinesManagerPageState();
+}
+
+class _MachinesManagerPageState extends State<MachinesManagerPage> {
+  bool get _locked => homeBusyG || machBusyG || chainRunning;
+
+  void _snack(String t) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: w.Text(t)));
+  }
+
+  void _commit() {
+    rebuildFromRegistry();
+    saveRegistry();
+    if (mounted) setState(() {});
+  }
+
+  bool _guard() {
+    if (!_locked) return true;
+    _snack('استنى لحد ما الفحص يخلص أو وقّفه الأول.');
+    return false;
+  }
+
+  // تعديل أو إضافة سطر (index = null = سطر جديد في الآخر)
+  Future<void> _edit(int? index) async {
+    if (!_guard()) return;
+    final cur = index == null ? MachineRow() : registry[index];
+    final tidCtl = TextEditingController(text: cur.tid);
+    final unitCtl = TextEditingController(text: cur.unit);
+    final merCtl = TextEditingController(text: cur.merchant);
+    var spare = cur.spare;
+    var active = cur.status != 'off';
+    final units = <String, String>{}; // Merchant ID -> اسم الوحدة (للاختيار السريع)
+    for (final r in registry) {
+      if (r.merchant.isNotEmpty) units.putIfAbsent(r.merchant, () => r.unit);
+    }
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (c) => StatefulBuilder(
+        builder: (c, setS) => AlertDialog(
+          title: w.Text(
+            index == null ? 'إضافة ماكينة' : 'ماكينة ${index + 1}',
+          ),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  controller: tidCtl,
+                  autofocus: index == null,
+                  keyboardType: TextInputType.number,
+                  maxLength: 8,
+                  decoration: const InputDecoration(
+                    labelText: 'رقم الترمنل TID (فاضي = مكان محجوز)',
+                    isDense: true,
+                  ),
+                ),
+                TextField(
+                  controller: unitCtl,
+                  decoration: const InputDecoration(
+                    labelText: 'اسم الوحدة',
+                    isDense: true,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: merCtl,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(
+                    labelText: 'Merchant ID (نفس الكود = نفس الوحدة)',
+                    isDense: true,
+                  ),
+                ),
+                if (units.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 6),
+                    child: Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      children: [
+                        for (final e in units.entries)
+                          ActionChip(
+                            visualDensity: VisualDensity.compact,
+                            label: w.Text(
+                              e.value.isEmpty ? e.key : e.value,
+                              style: const TextStyle(fontSize: 12),
+                            ),
+                            onPressed: () => setS(() {
+                              merCtl.text = e.key;
+                              if (unitCtl.text.trim().isEmpty) {
+                                unitCtl.text = e.value;
+                              }
+                            }),
+                          ),
+                      ],
+                    ),
+                  ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('شغالة (لو مقفولة مبتتحسبش ناقصة)'),
+                  value: active,
+                  onChanged: (v) => setS(() => active = v),
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('احتياطي (لا تُحسب ناقصة)'),
+                  value: spare,
+                  onChanged: (v) => setS(() => spare = v),
+                ),
+                if (cur.flag.isNotEmpty)
+                  w.Text(
+                    _flagText(cur.flag),
+                    style: const TextStyle(fontSize: 12),
+                  ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(c, false),
+              child: const Text('إلغاء'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(c, true),
+              child: const Text('حفظ'),
             ),
           ],
         ),
       ),
+    );
+    final tidRaw = tidCtl.text.trim();
+    final unit = unitCtl.text.trim();
+    final mer = merCtl.text.replaceAll(RegExp(r'\D'), '');
+    tidCtl.dispose();
+    unitCtl.dispose();
+    merCtl.dispose();
+    if (ok != true) return;
+    var tid = '';
+    if (tidRaw.isNotEmpty) {
+      final t = _cleanTid(tidRaw);
+      if (t == null) {
+        _snack('رقم الترمنل لازم يكون 8 أرقام.');
+        return;
+      }
+      final other = machineByTid(t);
+      if (other != null && !identical(other, cur)) {
+        _snack('الترمنل $t متسجل قبل كده (ماكينة ${registry.indexOf(other) + 1}).');
+        return;
+      }
+      tid = t;
+    }
+    if (tid.isEmpty && unit.isEmpty && mer.isEmpty) {
+      _snack('اكتب الترمنل أو اسم الوحدة أو الـ Merchant ID.');
+      return;
+    }
+    if (unit != cur.unit) cur.lockName = unit.isNotEmpty;
+    if (mer != cur.merchant) cur.lockMerch = mer.isNotEmpty;
+    cur
+      ..tid = tid
+      ..unit = unit
+      ..merchant = mer
+      ..spare = spare
+      ..status = active ? 'active' : 'off'
+      ..flag = '';
+    if (index == null) registry.add(cur);
+    _commit();
+  }
+
+  Future<void> _delete(int i) async {
+    if (!_guard()) return;
+    final m = registry[i];
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: w.Text('حذف ماكينة ${i + 1}؟'),
+        content: w.Text(
+          '${m.tid.isEmpty ? 'مكان محجوز' : 'TID: ${m.tid}'}${m.unit.isNotEmpty ? '\n${m.unit}' : ''}\n'
+          'الماكينات اللي بعدها أرقامها هتقل واحد.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(c, false),
+            child: const Text('إلغاء'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(c, true),
+            child: const Text('حذف'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    registry.removeAt(i);
+    _commit();
+  }
+
+  void _move(int i, int d) {
+    if (!_guard()) return;
+    final j = i + d;
+    if (j < 0 || j >= registry.length) return;
+    final m = registry.removeAt(i);
+    registry.insert(j, m);
+    _commit();
+  }
+
+  Future<void> _export() async {
+    final p = exportRegistryToExcel();
+    if (p == null) {
+      _snack('⚠️ فشل حفظ ملف الإعدادات.');
+      return;
+    }
+    _snack('✅ اتحفظ: $p');
+    try {
+      await Share.shareXFiles([XFile(p)]);
+    } catch (_) {}
+  }
+
+  Future<void> _import() async {
+    if (!_guard()) return;
+    if (!File(settingsPath).existsSync()) {
+      _snack('حط ملف A2R_Settings.xlsx في فولدر التطبيق ($baseDir) الأول.');
+      return;
+    }
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('استيراد من A2R_Settings.xlsx؟'),
+        content: const Text(
+          'السجل الحالي كله هيتستبدل باللي في الملف (اعمل تصدير الأول لو عايز نسخة).',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(c, false),
+            child: const Text('إلغاء'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(c, true),
+            child: const Text('استيراد'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    final n = importRegistryFromExcel(settingsPath);
+    if (mounted) setState(() {});
+    _snack(n > 0 ? '✅ اتقرا $n سطر' : '⚠️ مفيش ماكينات في الملف أو الملف مش مقروء.');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Scaffold(
+      appBar: AppBar(
+        toolbarHeight: 54,
+        title: w.Text(_l(context, 'إدارة الماكينات', 'Manage machines')),
+        actions: [
+          IconButton(
+            tooltip: _l(context, 'إضافة ماكينة', 'Add machine'),
+            icon: const Icon(Icons.add_circle_outline),
+            onPressed: () => _edit(null),
+          ),
+          PopupMenuButton<String>(
+            onSelected: (v) {
+              if (v == 'export') _export();
+              if (v == 'import') _import();
+            },
+            itemBuilder: (c) => const [
+              PopupMenuItem(
+                value: 'export',
+                child: Text('تصدير لـ A2R_Settings.xlsx'),
+              ),
+              PopupMenuItem(
+                value: 'import',
+                child: Text('استيراد من A2R_Settings.xlsx'),
+              ),
+            ],
+          ),
+        ],
+      ),
+      body: registry.isEmpty
+          ? Center(
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: w.Text(
+                  'لسه مفيش ماكينات.\n'
+                  'أول فحص تقفيل بيسجّل كل ماكينة تلقائي من الإيصال نفسه (TID + Merchant ID + اسم الوحدة) بترتيب ظهورها، '
+                  'وبعدها تقدر تعدّل الأسماء والترتيب من هنا.\n'
+                  'أو ضيف ماكينة بإيدك (+)، أو استورد ملف A2R_Settings.xlsx من القايمة.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: cs.onSurfaceVariant),
+                ),
+              ),
+            )
+          : ListView.separated(
+              itemCount: registry.length,
+              separatorBuilder: (_, __) => const Divider(height: 1),
+              itemBuilder: (c, i) {
+                final m = registry[i];
+                final off = m.status == 'off';
+                return ListTile(
+                  dense: true,
+                  onTap: () => _edit(i),
+                  leading: CircleAvatar(
+                    radius: 16,
+                    backgroundColor: _unitColor(m.row).withAlpha(40),
+                    child: w.Text(
+                      '${i + 1}',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.bold,
+                        color: _unitColor(m.row),
+                      ),
+                    ),
+                  ),
+                  title: w.Text(
+                    '${m.unit.isEmpty ? 'وحدة ${m.row}' : m.unit}${m.spare ? ' (احتياطي)' : ''}',
+                    style: TextStyle(
+                      fontWeight: FontWeight.bold,
+                      decoration: off ? TextDecoration.lineThrough : null,
+                    ),
+                  ),
+                  subtitle: w.Text(
+                    '${m.reserved ? 'مكان محجوز' : 'TID: ${m.tid}'}'
+                    '${m.merchant.isNotEmpty ? ' • MID: ${m.merchant}' : ''}'
+                    '${off ? ' • معطّلة (لا تُحسب ناقصة)' : ''}'
+                    '${m.flag.isNotEmpty ? '\n${_flagText(m.flag)}' : ''}',
+                  ),
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      IconButton(
+                        visualDensity: VisualDensity.compact,
+                        icon: const Icon(Icons.arrow_upward, size: 18),
+                        onPressed: i == 0 ? null : () => _move(i, -1),
+                      ),
+                      IconButton(
+                        visualDensity: VisualDensity.compact,
+                        icon: const Icon(Icons.arrow_downward, size: 18),
+                        onPressed: i == registry.length - 1
+                            ? null
+                            : () => _move(i, 1),
+                      ),
+                      IconButton(
+                        visualDensity: VisualDensity.compact,
+                        icon: const Icon(Icons.delete_outline, size: 18),
+                        onPressed: () => _delete(i),
+                      ),
+                    ],
+                  ),
+                );
+              },
+            ),
     );
   }
 }
