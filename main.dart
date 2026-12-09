@@ -1162,7 +1162,7 @@ const String kAppVersion = String.fromEnvironment(
 // بيسأل GitHub عن آخر Release لريبو mra2r/A2R-POS (مش POS2) — طلب واحد بس كل فتحة (وبحد أقصى كل ~6 ساعات وهو مفتوح).
 // المقارنة برقم البناء: التطبيق جواه APP_VERSION = "2.1.0+N" والـ Release اسمها build-N.
 // مفيش تثبيت لوحده خالص: بيظهر سؤال «حدّث / بعدين»، والتثبيت من شاشة أندرويد نفسها.
-const String kUpdOwner = 'mra2r';
+const String kUpdOwner = 'a2ra2r';
 const String kUpdRepo = 'A2R-POS';
 const String kUpdApkName = 'A2R-POS-Public.apk';
 const Duration kUpdEvery = Duration(hours: 6);
