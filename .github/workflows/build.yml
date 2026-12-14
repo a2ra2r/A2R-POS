@@ -66,6 +66,8 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <paths>
               <external-path name="all_ext" path="." />
+              <external-files-path name="upd_ext_files" path="Download/updates/" />
+              <files-path name="upd_files" path="updates/" />
               <cache-path name="upd_cache" path="upd/" />
           </paths>
           EOX
@@ -263,9 +265,10 @@ jobs:
                                   nativeRectPrep(src, dst, result)
                               }
                               "updDir" -> {
-                                  // Android 7+: كاش التطبيق الخاص + FileProvider. أقدم من 7: كاش خارجي (file:// لازم يتقري من المثبّت)
-                                  val base = if (Build.VERSION.SDK_INT >= 24) cacheDir else (externalCacheDir ?: cacheDir)
-                                  val d = File(base, "upd")
+                                  // فولدر خارجي ظاهر للتطبيق (Android/data/<pkg>/files/Download/updates):
+                                  // ملف التحديث يفضل موجود بعد الخروج علشان التثبيت/الاستكمال، وFileProvider بيغطيه.
+                                  val base = getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS) ?: filesDir
+                                  val d = File(base, "updates")
                                   d.mkdirs()
                                   result.success(d.absolutePath)
                               }
