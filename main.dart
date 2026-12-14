@@ -1202,7 +1202,8 @@ class UpdInfo {
   final String title;
   final String? apkUrl; // رابط الـ APK المباشر (لو موجود في الـ Release)
   final String pageUrl; // صفحة الـ Release (للمتصفح)
-  const UpdInfo(this.tag, this.title, this.apkUrl, this.pageUrl);
+  final int size; // حجم الـ APK من الـ Release (0 = مش معروف)
+  const UpdInfo(this.tag, this.title, this.apkUrl, this.pageUrl, [this.size = 0]);
   int? get build => updBuildOfTag(tag);
   String get shown {
     final m = RegExp(r'(\d+\.\d+\.\d+)').firstMatch(title);
@@ -1220,6 +1221,7 @@ UpdInfo? updParseRelease(String body) {
     final tag = (j['tag_name'] ?? '').toString();
     if (tag.isEmpty) return null;
     String? apk;
+    var size = 0;
     final assets = j['assets'];
     if (assets is List) {
       for (final a in assets) {
@@ -1227,7 +1229,10 @@ UpdInfo? updParseRelease(String body) {
         final n = (a['name'] ?? '').toString();
         final u = (a['browser_download_url'] ?? '').toString();
         if (u.isEmpty || !n.toLowerCase().endsWith('.apk')) continue;
-        if (apk == null || n == kUpdApkName) apk = u;
+        if (apk == null || n == kUpdApkName) {
+          apk = u;
+          size = a['size'] is int ? a['size'] as int : 0;
+        }
       }
     }
     final page = (j['html_url'] ?? '').toString();
@@ -1238,10 +1243,155 @@ UpdInfo? updParseRelease(String body) {
       page.isNotEmpty
           ? page
           : 'https://github.com/$kUpdOwner/$kUpdRepo/releases/latest',
+      size,
     );
   } catch (_) {
     return null;
   }
+}
+
+
+// ---- حفظ ملف التحديث واستكماله بعد الخروج والرجوع ----
+// الملف في فولدر خارجي ظاهر للتطبيق (Android/data/<pkg>/files/Download/updates)
+// واسمه فيه رقم النسخة، وجنبه .part للجزء اللي اتنزّل و .json لحالة التحميل.
+class _UpdLocal {
+  final int got;
+  final int total;
+  final bool complete;
+  const _UpdLocal(this.got, this.total, this.complete);
+  int get pct => total > 0 ? (got * 100 ~/ total).clamp(0, 100) : 0;
+}
+
+String _updSafeTag(String tag) => tag.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
+String _updFileName(UpdInfo info) => 'A2R-POS-Public-${_updSafeTag(info.tag)}.apk';
+File _updFinal(String dir, UpdInfo info) => File('$dir/${_updFileName(info)}');
+File _updPart(String dir, UpdInfo info) => File('${_updFinal(dir, info).path}.part');
+File _updStateFile(String dir, UpdInfo info) => File('${_updFinal(dir, info).path}.json');
+
+Future<String?> _updDirPath() async {
+  try {
+    final d = await _chan.invokeMethod<String>('updDir');
+    if (d == null || d.isEmpty) return null;
+    Directory(d).createSync(recursive: true);
+    return d;
+  } catch (_) {
+    return null;
+  }
+}
+
+bool _updPk(File f) {
+  try {
+    if (!f.existsSync() || f.lengthSync() < 100000) return false;
+    final raf = f.openSync();
+    final h = raf.readSync(2);
+    raf.closeSync();
+    return h.length == 2 && h[0] == 0x50 && h[1] == 0x4B;
+  } catch (_) {
+    return false;
+  }
+}
+
+void _updWriteState(String dir, UpdInfo info, int total, int got) {
+  try {
+    _updStateFile(dir, info).writeAsStringSync(
+      jsonEncode({
+        'tag': info.tag,
+        'title': info.title,
+        'url': info.apkUrl,
+        'page': info.pageUrl,
+        'total': total,
+        'got': got,
+      }),
+      flush: true,
+    );
+  } catch (_) {}
+}
+
+Map<String, dynamic>? _updReadState(File f) {
+  try {
+    final j = jsonDecode(f.readAsStringSync());
+    return j is Map<String, dynamic> ? j : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+/// نسخة أحدث بتنسخ اللي قبلها: نمسح ملفات أي نسخة تانية في فولدر التحديث.
+void _updCleanOthers(String dir, String? keepTag) {
+  try {
+    final keep = keepTag == null ? null : 'A2R-POS-Public-${_updSafeTag(keepTag)}.apk';
+    for (final e in Directory(dir).listSync()) {
+      if (e is! File) continue;
+      final n = e.path.split('/').last;
+      if (!n.startsWith('A2R-POS-Public-')) continue;
+      if (keep != null && n.startsWith(keep)) continue;
+      try {
+        e.deleteSync();
+      } catch (_) {}
+    }
+  } catch (_) {}
+}
+
+_UpdLocal _updInspect(String dir, UpdInfo info) {
+  _updCleanOthers(dir, info.tag);
+  var total = info.size;
+  final st = _updReadState(_updStateFile(dir, info));
+  if (total <= 0 && st != null && st['total'] is int) total = st['total'] as int;
+  final fin = _updFinal(dir, info);
+  final part = _updPart(dir, info);
+  if (fin.existsSync()) {
+    final len = fin.lengthSync();
+    if (_updPk(fin) && (total <= 0 || len == total)) {
+      return _UpdLocal(len, total > 0 ? total : len, true);
+    }
+    // ملف نهائي ناقص (اتقطع وقت النقل مثلاً) → يرجع .part ويتكمل
+    try {
+      if (!part.existsSync() && total > 0 && len < total) fin.renameSync(part.path);
+      else fin.deleteSync();
+    } catch (_) {}
+  }
+  var got = part.existsSync() ? part.lengthSync() : 0;
+  if (total > 0 && got > total) {
+    try {
+      part.deleteSync();
+    } catch (_) {}
+    got = 0;
+  }
+  if (total > 0 && got == total && _updPk(part)) {
+    try {
+      part.renameSync(fin.path);
+      return _UpdLocal(got, total, true);
+    } catch (_) {}
+  }
+  return _UpdLocal(got, total, false);
+}
+
+/// لو GitHub مش واصل (نت/حد المعدل) بس في تحديث محفوظ أحدث من المتثبت، نعرضه.
+Future<UpdInfo?> _updPersisted() async {
+  final dir = await _updDirPath();
+  if (dir == null) return null;
+  UpdInfo? best;
+  try {
+    for (final e in Directory(dir).listSync()) {
+      if (e is! File || !e.path.endsWith('.apk.json')) continue;
+      final st = _updReadState(e);
+      if (st == null) continue;
+      final tag = (st['tag'] ?? '').toString();
+      final url = (st['url'] ?? '').toString();
+      if (tag.isEmpty || url.isEmpty) continue;
+      if (!updIsNewer(kAppVersion, tag)) continue;
+      final info = UpdInfo(tag, (st['title'] ?? tag).toString(), url,
+          (st['page'] ?? '').toString(), st['total'] is int ? st['total'] as int : 0);
+      if (best == null || (info.build ?? 0) > (best.build ?? 0)) best = info;
+    }
+  } catch (_) {}
+  if (best == null) {
+    _updCleanOthers(dir, null); // مفيش محفوظ أحدث → ننضف القديم
+    return null;
+  }
+  final local = _updInspect(dir, best);
+  if (!local.complete && local.got <= 0) return null;
+  return best;
 }
 
 class _UpdState {
@@ -1323,8 +1473,14 @@ Future<void> updAutoCheck(BuildContext context) async {
   } finally {
     _UpdState.checking = false;
   }
-  if (info == null || info.apkUrl == null) return;
-  if (!updIsNewer(kAppVersion, info.tag)) return;
+  if (info == null || info.apkUrl == null) {
+    info = await _updPersisted(); // تحديث محفوظ (كامل أو جزئي) من فتحة قبل كده
+    if (info == null) return;
+  } else if (!updIsNewer(kAppVersion, info.tag)) {
+    final dir = await _updDirPath();
+    if (dir != null) _updCleanOthers(dir, null);
+    return;
+  }
   // متقاطعش شغل: استنى لحد ما الفحص يخلص
   for (var i = 0; i < 240 && _updBusy; i++) {
     await Future.delayed(const Duration(seconds: 30));
@@ -1349,6 +1505,12 @@ Future<void> updManualCheck(BuildContext context) async {
   if (!context.mounted) return;
   messenger.hideCurrentSnackBar();
   if (info == null) {
+    final saved = await _updPersisted();
+    if (saved != null && context.mounted) {
+      await _updAsk(context, saved);
+      return;
+    }
+    if (!context.mounted) return;
     messenger.showSnackBar(
       SnackBar(
         content: w.Text(
@@ -1366,6 +1528,9 @@ Future<void> updManualCheck(BuildContext context) async {
     await _updAsk(context, info);
     return;
   }
+  final dir0 = await _updDirPath();
+  if (dir0 != null) _updCleanOthers(dir0, null);
+  if (!context.mounted) return;
   messenger.showSnackBar(
     SnackBar(
       content: w.Text(
@@ -1381,6 +1546,12 @@ Future<void> _updAsk(BuildContext context, UpdInfo info) async {
   if (_UpdState.dialogOpen) return;
   _UpdState.dialogOpen = true;
   final ar = appSettings.isAr;
+  final dir0 = await _updDirPath();
+  final local = dir0 == null ? const _UpdLocal(0, 0, false) : _updInspect(dir0, info);
+  if (!context.mounted) {
+    _UpdState.dialogOpen = false;
+    return;
+  }
   bool? go;
   try {
     go = await showDialog<bool>(
@@ -1393,9 +1564,16 @@ Future<void> _updAsk(BuildContext context, UpdInfo info) async {
               : 'New update v${info.shown} — update now',
         ),
         content: w.Text(
-          ar
-              ? 'إنت دلوقتي على v${updShowVersion(kAppVersion)}.\nالتحديث بيتثبت فوق النسخة الحالية وبياناتك وإعداداتك زي ما هي.'
-              : "You're on v${updShowVersion(kAppVersion)}.\nThe update installs over this version; your data and settings stay.",
+          (ar
+                  ? 'إنت دلوقتي على v${updShowVersion(kAppVersion)}.\nالتحديث بيتثبت فوق النسخة الحالية وبياناتك وإعداداتك زي ما هي.'
+                  : "You're on v${updShowVersion(kAppVersion)}.\nThe update installs over this version; your data and settings stay.") +
+              (local.complete
+                  ? (ar ? '\nالتحديث متنزّل جاهز على الموبايل.' : '\nThe update is already downloaded.')
+                  : local.got > 0
+                      ? (ar
+                          ? '\nاتنزّل منه ${local.pct}% قبل كده، وهيتكمل من مكان ما وقف.'
+                          : '\n${local.pct}% was downloaded before; it will resume.')
+                      : ''),
         ),
         actions: [
           TextButton(
@@ -1404,7 +1582,11 @@ Future<void> _updAsk(BuildContext context, UpdInfo info) async {
           ),
           FilledButton(
             onPressed: () => Navigator.pop(ctx, true),
-            child: w.Text(ar ? 'حدّث' : 'Update'),
+            child: w.Text(local.complete
+                ? (ar ? 'تثبيت' : 'Install')
+                : local.got > 0
+                    ? (ar ? 'استكمال التحميل ${local.pct}%' : 'Resume download ${local.pct}%')
+                    : (ar ? 'حدّث' : 'Update')),
           ),
         ],
       ),
@@ -1433,7 +1615,18 @@ Future<void> _updOpenBrowser(UpdInfo info) async {
 
 Future<void> _updDownloadAndInstall(BuildContext context, UpdInfo info) async {
   final ar = appSettings.isAr;
-  final progress = ValueNotifier<double?>(null);
+  final dir = await _updDirPath();
+  if (dir == null) {
+    await _updOpenBrowser(info);
+    return;
+  }
+  var local = _updInspect(dir, info);
+  if (local.complete) {
+    if (context.mounted) await _updInstall(context, _updFinal(dir, info), info);
+    return;
+  }
+  final progress = ValueNotifier<double?>(
+      local.total > 0 ? local.got / local.total : null);
   var cancelled = false;
   HttpClient? hc;
   final nav = Navigator.of(context);
@@ -1462,7 +1655,7 @@ Future<void> _updDownloadAndInstall(BuildContext context, UpdInfo info) async {
               hc?.close(force: true);
               Navigator.pop(ctx);
             },
-            child: w.Text(ar ? 'إلغاء' : 'Cancel'),
+            child: w.Text(ar ? 'إيقاف مؤقت' : 'Pause'),
           ),
         ],
       ),
@@ -1473,56 +1666,96 @@ Future<void> _updDownloadAndInstall(BuildContext context, UpdInfo info) async {
   }
 
   File? apk;
+  var got = local.got;
+  var total = local.total;
   try {
-    final dir = await _chan.invokeMethod<String>('updDir');
-    if (dir == null || dir.isEmpty) throw 'no dir';
-    final d = Directory(dir);
-    if (d.existsSync()) {
-      for (final f in d.listSync()) {
-        try {
-          f.deleteSync(recursive: true);
-        } catch (_) {}
-      }
-    } else {
-      d.createSync(recursive: true);
-    }
-    final out = File('$dir/A2R-POS-Public-${info.tag}.apk');
-    final part = File('${out.path}.part');
+    final out = _updFinal(dir, info);
+    final part = _updPart(dir, info);
+    _updWriteState(dir, info, total, got);
     hc = HttpClient()
       ..connectionTimeout = const Duration(seconds: 20)
       ..userAgent = 'A2R-POS-Public';
     final rq = await hc.getUrl(Uri.parse(info.apkUrl!));
     rq.followRedirects = true;
     rq.maxRedirects = 8;
+    if (got > 0) rq.headers.set(HttpHeaders.rangeHeader, 'bytes=$got-');
     final rs = await rq.close();
-    if (rs.statusCode != 200) throw 'http ${rs.statusCode}';
-    final total = rs.contentLength;
-    var got = 0;
-    final sink = part.openWrite();
-    try {
-      await for (final chunk in rs.timeout(const Duration(seconds: 60))) {
-        if (cancelled) break;
-        sink.add(chunk);
-        got += chunk.length;
-        if (total > 0) progress.value = got / total;
+    if (rs.statusCode == 416 && total > 0 && got == total) {
+      // الجزء المحفوظ هو الملف كله أصلاً
+    } else if (rs.statusCode == 200 || rs.statusCode == 206) {
+      if (rs.statusCode == 206) {
+        final cr = rs.headers.value(HttpHeaders.contentRangeHeader) ?? '';
+        final m = RegExp(r'bytes (\d+)-(\d+)/(\d+|\*)').firstMatch(cr);
+        if (m == null || int.parse(m.group(1)!) != got) {
+          try {
+            part.deleteSync();
+          } catch (_) {}
+          throw 'range mismatch';
+        }
+        if (m.group(3) != '*') total = int.parse(m.group(3)!);
+        if (total <= 0 && rs.contentLength > 0) total = got + rs.contentLength;
+      } else {
+        // السيرفر مردش بـ Range → نبدأ من الأول
+        got = 0;
+        if (rs.contentLength > 0) total = rs.contentLength;
+        if (total <= 0) total = info.size;
       }
-    } finally {
-      await sink.close();
-    }
-    if (cancelled) {
+      final sink = part.openWrite(
+          mode: rs.statusCode == 206 ? FileMode.append : FileMode.write);
+      var sinceFlush = 0;
+      var lastState = DateTime.now();
       try {
-        part.deleteSync();
-      } catch (_) {}
-      return;
+        await for (final chunk in rs.timeout(const Duration(seconds: 60))) {
+          if (cancelled) break;
+          sink.add(chunk);
+          got += chunk.length;
+          sinceFlush += chunk.length;
+          if (total > 0) progress.value = (got / total).clamp(0.0, 1.0);
+          if (sinceFlush >= 1024 * 1024 ||
+              DateTime.now().difference(lastState).inSeconds >= 2) {
+            sinceFlush = 0;
+            lastState = DateTime.now();
+            await sink.flush(); // البايتات والحالة يتسجلوا أول بأول
+            _updWriteState(dir, info, total, got);
+          }
+        }
+      } finally {
+        await sink.flush();
+        await sink.close();
+        _updWriteState(dir, info, total, got);
+      }
+    } else {
+      throw 'http ${rs.statusCode}';
     }
-    if (got < 100000 || (total > 0 && got != total)) throw 'short $got/$total';
-    part.renameSync(out.path);
+    if (cancelled) return; // الجزء المحفوظ يفضل مكانه للاستكمال
+    local = _updInspect(dir, info);
+    if (!local.complete) {
+      if (got < 100000 || (total > 0 && got != total)) throw 'short $got/$total';
+      if (!_updPk(part)) throw 'not apk';
+      if (out.existsSync()) out.deleteSync();
+      part.renameSync(out.path);
+      _updWriteState(dir, info, total > 0 ? total : got, got);
+    }
     apk = out;
   } catch (e) {
     _dbg('UPDATE download error $e');
     closeProgress();
     if (cancelled) return;
-    // التنزيل من جوه التطبيق فشل (نت / TLS قديم) → نفتح الرابط في المتصفح
+    if (got > 0) {
+      // وقف في النص: الجزء محفوظ، والمرة الجاية «استكمال التحميل»
+      if (context.mounted) {
+        final pct = total > 0 ? ' ${(got * 100 ~/ total).clamp(0, 100)}%' : '';
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: w.Text(ar
+                ? 'التحميل وقف عند$pct واتحفظ — دوس «دوّر على تحديث» علشان تكمّله.'
+                : 'Download paused at$pct and saved — tap “Check for update” to resume.'),
+          ),
+        );
+      }
+      return;
+    }
+    // التنزيل من جوه التطبيق فشل من أوله (نت / TLS قديم) → نفتح الرابط في المتصفح
     await _updOpenBrowser(info);
     if (context.mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
